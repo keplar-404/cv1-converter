@@ -135,6 +135,8 @@ pub fn convert_tuned(path: str, target: str, tune: Tune) -> str needs { std.sys.
         if target != "png" && target != "jpg" && target != "gif" {
             for a in media_quality(target, tune) { extra.push(a.clone()) }
         }
+        // Sound taken from a video leaves the picture behind.
+        if audio().contains(target) { extra.push("-vn") }
         if target == "ogg" {
             // Without libvorbis, Opus inside an Ogg file is the next best.
             let other: Vec<str> = extra.clone()
