@@ -1,0 +1,29 @@
+Package {
+    name: "conv"
+    version: "0.1.0"
+    entry: "conv.main"
+    ffi: Ffi {
+        symbols: ["GetModuleHandleW", "LoadLibraryW", "GetProcAddress", "GetConsoleWindow", "GetLocalTime", "SystemTimeToFileTime", "GetCurrentProcessId", "GetFileAttributesW", "GlobalAlloc", "GlobalFree", "RtlMoveMemory", "@indirect", "FindWindowExW", "GetWindowThreadProcessId", "LoadImageW", "SendMessageW", "PostMessageW", "SetTimer", "KillTimer", "SetPropW", "RemovePropW", "OpenClipboard", "GetClipboardData", "CloseClipboard", "DragAcceptFiles", "DragQueryFileW", "DragFinish", "ShellExecuteW", "SHBrowseForFolderW", "SHGetPathFromIDListW", "SetWindowSubclass", "DefSubclassProc", "DwmSetWindowAttribute", "GetOpenFileNameW", "CoInitializeEx", "CoTaskMemFree", "PlaySoundA", "GetWindowLongPtrW", "SetWindowLongPtrW", "GetWindowRect", "GetClientRect", "SystemParametersInfoW", "GetDpiForWindow", "SetWindowPos", "conv_wndproc", "conv_timerproc"]
+        windows: Link { libs: ["user32", "shell32", "comctl32", "dwmapi", "comdlg32", "ole32", "winmm", "kernel32"] }
+    }
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "yaml", source: .Blood },
+        Dep { name: "toml", source: .Blood },
+        Dep { name: "csv", source: .Blood },
+        Dep { name: "xml", source: .Blood },
+        Dep { name: "msgpack", source: .Blood },
+        Dep { name: "cbor", source: .Blood },
+        Dep { name: "md", source: .Blood },
+        Dep { name: "html", source: .Blood },
+        Dep { name: "pdf", source: .Blood },
+        Dep { name: "image", source: .Blood },
+        Dep { name: "svg", source: .Blood },
+        Dep { name: "zip", source: .Blood },
+        Dep { name: "tar", source: .Blood },
+        Dep { name: "brotli", source: .Blood },
+        Dep { name: "lz4", source: .Blood },
+        Dep { name: "xz", source: .Blood },
+    ]
+}

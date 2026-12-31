@@ -1,0 +1,34 @@
+namespace conv
+
+// Windows: the calls themselves are in win32.blood.
+
+pub layer Desk.Live: Desk needs { std.sys.Env, std.sys.Fs, std.Unsafe, Kernel, KernelRead, Direct, User, Shell, Extra, Frame, Thunks } {
+    fn home() -> str { std.sys.Env.var("USERPROFILE") ?? "." }
+    fn local_now() -> (u64, str) { windows_clock() }
+    fn play(which: u64, wave: [u8]) {
+        // 1 asynchronous, 2 no default sound, 4 from memory.
+        let _ = Extra.play(wave, 0, 7)
+    }
+    fn choose(how: str) -> Vec<str> {
+        let title: Vec<u16> = wide("Converter")
+        let owner: u64 = User.find_window(0, 0, 0, title.view_of())
+        if how == "folder" {
+            choose_folder(owner)
+        } else {
+            choose_files(owner, if how.starts_with("files:") { how[6..how.len()].clone() } else { "" })
+        }
+    }
+    fn reveal(path: str) { show_in_explorer(path) }
+    fn clipboard_files() -> Vec<str> { copied_files() }
+    fn take_drop() -> Vec<str> { dropped_files() }
+    fn start_self(own: str, args: Vec<str>) -> bool { launch_self(own, args) }
+    fn prepare_window() { hook_window() }
+    fn quiet_console() { hidden_console() }
+    fn wakes() -> bool { true }
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe, std.sys.Host, ui.WindowHost, std.os.Libc, Kernel, KernelRead, Direct, User, Shell, Extra, Frame, Thunks, Desk.Live } {
+        run()
+    }
+}

@@ -1,0 +1,136 @@
+# Builds and tests on Windows, Linux and macOS. A tag such as v0.1.0 also
+# publishes the three downloads as a GitHub release.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  linux:
+    # The oldest system built on decides the oldest system that can run it.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libwayland-dev libxcb1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev \
+            ffmpeg libarchive-tools file
+          wget -qO llvm.sh https://apt.llvm.org/llvm.sh
+          sudo bash llvm.sh 19
+      - name: Blood and wgpu-native
+        run: |
+          curl -sfLO "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          curl -sfLO https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.0.0/wgpu-linux-x86_64-release.zip
+          sha256sum -c - <<SUMS
+          6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  blood-$BLOOD_VERSION-linux-x86_64.tar.gz
+          cf614af80f23c6364a13f6569e7ae4ca7367ebf6062e3d3d6e80e205264636b4  wgpu-linux-x86_64-release.zip
+          SUMS
+          mkdir -p "$HOME/blood" wgpu
+          tar -xzf "blood-$BLOOD_VERSION-linux-x86_64.tar.gz" -C "$HOME/blood"
+          echo "$HOME/blood" >> "$GITHUB_PATH"
+          unzip -q wgpu-linux-x86_64-release.zip -d wgpu
+          sudo mkdir -p /usr/local/include/webgpu
+          sudo cp wgpu/include/webgpu/*.h /usr/local/include/webgpu/
+          sudo cp wgpu/lib/libwgpu_native.so /usr/local/lib/
+          sudo ldconfig
+      - name: Build
+        run: sh scripts/build-unix.sh
+        env:
+          BLOOD_CC: clang-19
+      - name: Convert every format
+        run: python3 tests/test-all.py dist/converter
+      - name: AppImage
+        run: |
+          curl -sfL -o appimagetool https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          APPIMAGETOOL="$PWD/appimagetool" sh scripts/appimage.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*.AppImage
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: brew install ffmpeg librsvg
+      - name: Blood
+        run: |
+          curl -sfLO "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-macos-arm64.tar.gz"
+          echo "67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1  blood-$BLOOD_VERSION-macos-arm64.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$HOME/blood"
+          tar -xzf "blood-$BLOOD_VERSION-macos-arm64.tar.gz" -C "$HOME/blood"
+          echo "$HOME/blood" >> "$GITHUB_PATH"
+      - name: Build
+        run: sh scripts/build-unix.sh
+      - name: Convert every format
+        run: python3 tests/test-all.py dist/converter
+      - name: App bundle
+        run: |
+          case "$GITHUB_REF_NAME" in v*) v=${GITHUB_REF_NAME#v} ;; *) v=0.0.0 ;; esac
+          sh scripts/macos-app.sh "$v"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*.zip
+
+  windows:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+      - name: Blood and ffmpeg
+        shell: pwsh
+        run: |
+          $zip = "blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+          curl.exe -sfLO "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/$zip"
+          if ((Get-FileHash $zip).Hash -ne "096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b") { throw "checksum mismatch" }
+          Expand-Archive $zip "$env:RUNNER_TEMP\blood"
+          $blood = Get-ChildItem "$env:RUNNER_TEMP\blood" -Recurse -Filter blood.exe | Select-Object -First 1
+          $blood.DirectoryName | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+          choco install ffmpeg -y --no-progress
+      - name: Build
+        shell: powershell
+        run: .\scripts\build-windows.ps1
+      - name: Convert every format
+        run: python tests/test-all.py dist/converter.exe
+      - name: Package
+        shell: pwsh
+        run: |
+          Copy-Item packaging/windows/install.ps1, packaging/windows/converter.ico dist
+          Compress-Archive dist/* CV1-Converter-windows-x86_64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: CV1-Converter-windows-x86_64.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: files
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd files
+          sha256sum * > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --generate-notes

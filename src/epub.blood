@@ -1,0 +1,83 @@
+namespace conv
+
+// EPUB is a zip of XHTML chapters; the OPF file lists them in reading order.
+
+struct Tag {
+    name: str
+    id: str
+    href: str
+}
+
+/// Start tags of an XML file, with the three attributes EPUB navigation needs.
+fn tags(bytes: [u8]) -> Vec<Tag> fails { Oops } {
+    let s: xml.Scanner = xml.Scanner.new()
+    s.push(bytes)
+    s.finish()
+    let out: Vec<Tag> = []
+    loop {
+        let step: xml.Step = try { s.next()? } catch { _ => fail Oops { msg: "not a readable EPUB" } }
+        if step is .Token { token } {
+            if token.kind is .StartTag || token.kind is .EmptyTag {
+                let buf: [u8] = s.buffer()
+                let tag: Tag = Tag { name: utf8(token.local(buf))?, id: "", href: "" }
+                if token.attr(buf, "id") is .Some(a) { tag.id = a.value(buf) }
+                if token.attr(buf, "idref") is .Some(a) { tag.id = a.value(buf) }
+                if token.attr(buf, "href") is .Some(a) { tag.href = a.value(buf) }
+                if token.attr(buf, "full-path") is .Some(a) { tag.href = a.value(buf) }
+                out.push(move tag)
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+fn entry(bytes: [u8], path: str) -> Vec<u8> fails { Oops } {
+    try {
+        let opts = zip.Options.default()
+        zip.Archive.from_bytes_with(bytes, opts)?.bytes(path, opts)?
+    } catch { _ => fail Oops { msg: "not a readable EPUB" } }
+}
+
+pub fn epub_html(bytes: [u8]) -> str fails { Oops } {
+    let opf_path: str = ""
+    for t in tags(entry(bytes, "META-INF/container.xml")?.view_of())? {
+        if t.name == "rootfile" { opf_path = t.href.clone() }
+    }
+    let parts: Vec<str> = opf_path.split("/")
+    let folder: str = opf_path[0..opf_path.len() - (parts.get_cloned(parts.len() - 1) ?? "").len()]
+    let listed: Vec<Tag> = tags(entry(bytes, opf_path)?.view_of())?
+    let out: str = ""
+    for ref in listed {
+        if ref.name != "itemref" { continue }
+        for item in listed {
+            if item.name == "item" && item.id == ref.id {
+                let chapter: Vec<u8> = entry(bytes, "$folder${item.href}")?
+                out.push(body_of(std.text.from_utf8_lossy(chapter.view_of())))
+                out.push("\n")
+            }
+        }
+    }
+    out
+}
+
+pub fn write_epub(title: str, body: str) -> Vec<u8> fails { Oops } {
+    let name: str = esc(title)
+    let head: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    let container: str = "$head<container version=\"1.0\" xmlns=\"urn:oasis:names:tc:opendocument:xmlns:container\"><rootfiles><rootfile full-path=\"content.opf\" media-type=\"application/oebps-package+xml\"/></rootfiles></container>"
+    let opf: str = "$head<package xmlns=\"http://www.idpf.org/2007/opf\" version=\"3.0\" unique-identifier=\"uid\"><metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:identifier id=\"uid\">urn:conv:$name</dc:identifier><dc:title>$name</dc:title><dc:language>en</dc:language><meta property=\"dcterms:modified\">2026-01-01T00:00:00Z</meta></metadata><manifest><item id=\"c1\" href=\"chapter.xhtml\" media-type=\"application/xhtml+xml\"/><item id=\"nav\" href=\"nav.xhtml\" media-type=\"application/xhtml+xml\" properties=\"nav\"/></manifest><spine><itemref idref=\"c1\"/></spine></package>"
+    let open: str = "$head<html xmlns=\"http://www.w3.org/1999/xhtml\" xmlns:epub=\"http://www.idpf.org/2007/ops\"><head><title>$name</title></head><body>\n"
+    let chapter: str = "$open$body</body></html>"
+    let nav: str = "$open<nav epub:type=\"toc\"><ol><li><a href=\"chapter.xhtml\">$name</a></li></ol></nav></body></html>"
+    let archive = zip.Archive.new()
+    try {
+        // The mimetype entry must come first and be stored uncompressed.
+        archive.put("mimetype", std.bytes.of_str("application/epub+zip").view_of(), .Stored)?
+        archive.put("META-INF/container.xml", std.bytes.of_str(container).view_of(), .Deflated)?
+        archive.put("content.opf", std.bytes.of_str(opf).view_of(), .Deflated)?
+        archive.put("chapter.xhtml", std.bytes.of_str(chapter).view_of(), .Deflated)?
+        archive.put("nav.xhtml", std.bytes.of_str(nav).view_of(), .Deflated)?
+    } catch { _ => fail Oops { msg: "cannot write EPUB" } }
+    zip.Archive.to_bytes(archive)
+}

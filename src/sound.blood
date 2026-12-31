@@ -1,0 +1,63 @@
+namespace conv
+
+// The machine's noises, made here as small WAV files held in memory.
+
+const RATE: u64 = 22050
+
+fn le(mut out: Vec<u8>, value: u64, bytes: u64) {
+    let v: u64 = value
+    for _ in 0..bytes {
+        out.push((v % 256).to_u8())
+        v = v / 256
+    }
+}
+
+fn wave(samples: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str("RIFF")
+    le(mut out, 36 + samples.len(), 4)
+    for c in std.bytes.of_str("WAVEfmt ") { out.push(c) }
+    le(mut out, 16, 4)
+    le(mut out, 1, 2)
+    le(mut out, 1, 2)
+    le(mut out, RATE, 4)
+    le(mut out, RATE, 4)
+    le(mut out, 1, 2)
+    le(mut out, 8, 2)
+    for c in std.bytes.of_str("data") { out.push(c) }
+    le(mut out, samples.len(), 4)
+    for s in samples { out.push(s) }
+    out
+}
+
+/// A decaying square tone at `hz`, `millis` long, with `grit` parts of noise.
+fn tone(mut out: Vec<u8>, hz: u64, millis: u64, loud: u64, grit: u64) {
+    let n: u64 = RATE * millis / 1000
+    let period: u64 = std.num.max(RATE / hz, 2)
+    let noise: u64 = 7919
+    for i in 0..n {
+        noise = (noise * 1103515245 + 12345) % 2147483648
+        let level: u64 = loud * (n - i) / n
+        let high: bool = i % period < period / 2
+        if grit > 0 && noise / 65536 % 10 < grit { high = noise % 2 == 0 }
+        out.push((if high { 128 + level } else { 128 - level }).to_u8())
+    }
+}
+
+/// 0 key click, 1 the big button, 2 finished, 3 jam, 4 paper feeding.
+pub fn sounds() -> Vec<Vec<u8>> {
+    let click: Vec<u8> = []
+    tone(mut click, 1900, 24, 34, 2)
+    let go: Vec<u8> = []
+    tone(mut go, 160, 70, 60, 4)
+    tone(mut go, 90, 110, 50, 2)
+    let done: Vec<u8> = []
+    tone(mut done, 660, 90, 34, 0)
+    tone(mut done, 880, 90, 34, 0)
+    tone(mut done, 1320, 220, 34, 0)
+    let jam: Vec<u8> = []
+    tone(mut jam, 150, 160, 50, 1)
+    tone(mut jam, 110, 260, 50, 1)
+    let feed: Vec<u8> = []
+    for _ in 0..6 { tone(mut feed, 420, 28, 22, 8) }
+    [wave(click), wave(go), wave(done), wave(jam), wave(feed)]
+}

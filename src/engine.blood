@@ -1,0 +1,181 @@
+namespace conv
+
+// The one entry point: convert a file on disk into another format beside it.
+
+/// The file name without its folder or extension.
+pub fn stem_of(path: str) -> str {
+    let parts: Vec<str> = path.replace("\\", "/").split("/")
+    let name: str = parts.get(parts.len() - 1) ?? ""
+    let ext: str = ext_of(name)
+    if ext.is_empty() { return name }
+    // The written extension may be an alias ("jpeg"), so cut at the dot itself.
+    let dots: Vec<str> = name.split(".")
+    let cut: u64 = if ext.starts_with("tar.") && dots.len() > 2 { 2 } else { 1 }
+    let kept: Vec<str> = []
+    for i in 0..dots.len() - cut { kept.push(dots.get_cloned(i) ?? "") }
+    std.text.join(kept, ".")
+}
+
+fn folder_of(path: str) -> str {
+    let norm: str = path.replace("\\", "/")
+    let parts: Vec<str> = norm.split("/")
+    let name: str = parts.get(parts.len() - 1) ?? ""
+    norm[0..norm.len() - name.len()].clone()
+}
+
+/// A path next to the source that does not overwrite anything.
+fn output_path(path: str, target: str) -> str needs { std.sys.Fs } {
+    let folder: str = folder_of(path)
+    let stem: str = stem_of(path)
+    let source: str = ext_of(path)
+    let whole: Vec<str> = path.replace("\\", "/").split("/")
+    let name: str = whole.get(whole.len() - 1) ?? ""
+    // "report.pdf" compresses to "report.pdf.gz"; "report.txt.gz" unpacks to "report.txt".
+    let wraps: bool = !archive_in().contains(source) && (target == "zip" || target == "tar.gz" || single_out().contains(target))
+    let base: str = if target == "unpacked" { stem.clone() } else if wraps { "$name.$target" } else { "$stem.$target" }
+    let candidate: str = "$folder$base"
+    loop (n: u64 = 1) {
+        let taken: bool = std.sys.Fs.exists(candidate) catch { _ => false }
+        if taken {
+            candidate = "$folder($n) $base"
+            continue(n + 1)
+        } else {
+            break
+        }
+    }
+    candidate
+}
+
+fn run_tool(argv: Vec<str>, failed: str) needs { std.sys.Process } fails { Oops } {
+    try {
+        let _ = std.sys.Process.run(std.sys.argv_command(argv.clone()))?
+    } catch { _ => fail Oops { msg: failed.clone() } }
+}
+
+fn run_ffmpeg(input: str, output: str, extra: Vec<str>) needs { std.sys.Process } fails { Oops } {
+    let argv: Vec<str> = ["ffmpeg", "-nostdin", "-v", "error", "-i", input.clone()]
+    for a in extra { argv.push(a.clone()) }
+    argv.push(output.clone())
+    run_tool(argv, "ffmpeg failed (is it installed and on PATH?)")?
+}
+
+/// A file name in the temporary folder that nothing else is using.
+fn temp_file(ext: str) -> str needs { std.sys.Env, std.sys.Clock } {
+    let folder: str = std.sys.Env.var("TEMP") ?? std.sys.Env.var("TMPDIR") ?? "/tmp"
+    "$folder/conv-${std.time.wall_ns()}.$ext"
+}
+
+/// libarchive's tar: built into Windows and macOS, a package on Linux.
+fn archive_tool() -> str needs { std.sys.Env } {
+    match std.os.target() {
+        .Windows => "${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\System32\\tar.exe"
+        .MacOs => "/usr/bin/tar"
+        _ => "bsdtar"
+    }
+}
+
+/// 7z and rar are read by libarchive's tar, which repacks them as tar.
+fn foreign_as_tar(path: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Oops } {
+    let temp: str = temp_file("tar")
+    run_tool([archive_tool(), "-cf", temp.clone(), "@$path"], "cannot read this archive (encrypted or damaged?)")?
+    let bytes: Vec<u8> = try { std.sys.Fs.read(temp)? } catch { _ => fail Oops { msg: "cannot read this archive" } }
+    std.sys.Fs.remove(temp) catch { _ => {} }
+    bytes
+}
+
+/// The dials of the machine.
+@derive(Copy) pub struct Tune {
+    /// 0 best, 1 balanced, 2 smallest.
+    quality: u64 = 0
+    /// Picture size in percent.
+    size: u64 = 100
+    /// Quarter turns clockwise.
+    turn: u64 = 0
+}
+
+fn jpeg_quality(t: Tune) -> u32 { if t.quality == 0 { 90 } else if t.quality == 1 { 75 } else { 55 } }
+
+/// ffmpeg settings for the quality dial.
+fn media_quality(target: str, t: Tune) -> Vec<str> {
+    if target == "mp3" || target == "m4a" || target == "aac" || target == "ogg" || target == "opus" {
+        ["-b:a", if t.quality == 0 { "224k" } else if t.quality == 1 { "128k" } else { "80k" }]
+    } else if target == "mp4" || target == "mkv" || target == "mov" {
+        ["-crf", if t.quality == 0 { "20" } else if t.quality == 1 { "26" } else { "32" }]
+    } else if target == "webm" {
+        ["-b:v", "0", "-crf", if t.quality == 0 { "28" } else if t.quality == 1 { "34" } else { "42" }]
+    } else {
+        []
+    }
+}
+
+/// Converts `path` to `target` with the usual settings.
+pub fn convert(path: str, target: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Oops } {
+    convert_tuned(path, target, Tune {})?
+}
+
+/// Converts `path` to `target` and returns the path of the new file.
+pub fn convert_tuned(path: str, target: str, tune: Tune) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Oops } {
+    let source: str = ext_of(path)
+    if !targets(source).contains(target) { fail Oops { msg: "cannot convert ${if source.is_empty() { "this file" } else { source.clone() }} to $target" } }
+    let out: str = output_path(path, target)
+    let media: bool = audio().contains(source) || video().contains(source) || subtitles().contains(source) || (source == "gif" && video().contains(target))
+    let packing: bool = target == "zip" || target == "tar.gz" || single_out().contains(target) || archive_out().contains(target)
+    if media && !packing {
+        let extra: Vec<str> = if target == "png" || target == "jpg" { ["-frames:v", "1", "-update", "1"] } else if source == "gif" { ["-pix_fmt", "yuv420p", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"] } else { [] }
+        if target != "png" && target != "jpg" && target != "gif" {
+            for a in media_quality(target, tune) { extra.push(a.clone()) }
+        }
+        run_ffmpeg(path, out, extra)?
+        return out
+    }
+    let picture: bool = image_out().contains(source) || source == "svg"
+    // Blood has no AVIF codec, so ffmpeg stands between AVIF and PNG.
+    if picture && !packing && (source == "avif" || target == "avif") {
+        let png: str = temp_file("png")
+        if source == "avif" {
+            run_ffmpeg(path, png, ["-frames:v", "1", "-update", "1"])?
+        } else {
+            let original: Vec<u8> = try { std.sys.Fs.read(path)? } catch { _ => fail Oops { msg: "cannot read the file" } }
+            let converted: Vec<u8> = if source == "png" { original.clone() } else { write_image(source, "png", original.view_of(), tune)? }
+            try { std.sys.Fs.write(png, converted)? } catch { _ => fail Oops { msg: "cannot write a temporary file" } }
+        }
+        if target == "avif" {
+            run_ffmpeg(png, out, ["-frames:v", "1", "-c:v", "libaom-av1", "-still-picture", "1", "-pix_fmt", "yuv420p", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"])?
+        } else {
+            let decoded: Vec<u8> = try { std.sys.Fs.read(png)? } catch { _ => fail Oops { msg: "cannot read this AVIF" } }
+            let made: Vec<u8> = if target == "png" { decoded.clone() } else { write_image("png", target, decoded.view_of(), tune)? }
+            try { std.sys.Fs.write(out, made)? } catch { _ => fail Oops { msg: "cannot write $out" } }
+        }
+        std.sys.Fs.remove(png) catch { _ => {} }
+        return out
+    }
+    let foreign: bool = (source == "7z" || source == "rar") && archive_out().contains(target)
+    let bytes: Vec<u8> = if foreign {
+        foreign_as_tar(path)?
+    } else {
+        try { std.sys.Fs.read(path)? } catch { _ => fail Oops { msg: "cannot read the file" } }
+    }
+    let data: [u8] = bytes.view_of()
+    let made: Vec<u8> = if archive_in().contains(source) && archive_out().contains(target) {
+        repack(if foreign { "tar" } else { source.clone() }, target, data)?
+    } else if target == "unpacked" {
+        decompress(source, data)?
+    } else if packing {
+        let whole: Vec<str> = path.replace("\\", "/").split("/")
+        wrap_file(whole.get(whole.len() - 1) ?? "file", target, data)?
+    } else if picture {
+        write_image(source, target, data, tune)?
+    } else if doc_out().contains(target) {
+        write_doc(source, target, data, stem_of(path))?
+    } else {
+        write_data(target, read_data(source, data)?)?
+    }
+    try { std.sys.Fs.write(out, made)? } catch { _ => fail Oops { msg: "cannot write $out" } }
+    out
+}
+
+test "names are split correctly" {
+    assert stem_of("C:\\x\\a.b.JPEG") == "a.b"
+    assert stem_of("/x/a.tar.gz") == "a"
+    assert folder_of("C:\\x\\a.png") == "C:/x/"
+}

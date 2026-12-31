@@ -1,0 +1,318 @@
+namespace conv
+
+// Images and archives.
+
+const MAX_UNPACKED: u64 = 1_000_000_000
+
+fn load_image(format: str, bytes: [u8]) -> image.Image fails { Oops } {
+    if format == "svg" {
+        let surface: svg.Surface = try { svg.render(bytes, 0, 0)? } catch { _ => fail Oops { msg: "cannot draw this SVG" } }
+        return image.Image { w: surface.width.to_u32(), h: surface.height.to_u32(), pixels: surface.pixels.clone() }
+    }
+    if format == "ico" { return ico_image(bytes)? }
+    try { image.decode(bytes, image.Caps.default())? } catch { _ => fail Oops { msg: "cannot decode this $format image (damaged or too large?)" } }
+}
+
+/// Rounds every pixel to a fixed 6x6x6 palette, so GIF's 256-color limit is met.
+fn quantize(mut img: image.Image) {
+    loop (i: u64 = 0) {
+        if i + 3 < img.pixels.len() {
+            for c in 0..3u64 {
+                let v: u32 = img.pixels[i + c].to_u32()
+                img.pixels[i + c] = (((v + 25) / 51) * 51).to_u8()
+            }
+            img.pixels[i + 3] = if img.pixels[i + 3] < 128 { 0 } else { 255 }
+            continue(i + 4)
+        } else {
+            break
+        }
+    }
+}
+
+/// Turns a picture a quarter turn clockwise, `turns` times.
+fn turned(mut img: image.Image, turns: u64) -> image.Image {
+    let out: image.Image = image.Image { w: img.w, h: img.h, pixels: img.pixels.clone() }
+    for _ in 0..turns % 4 {
+        let w: u64 = out.w.to_u64()
+        let h: u64 = out.h.to_u64()
+        let pixels: Vec<u8> = []
+        for y in 0..w {
+            for x in 0..h {
+                let from: u64 = ((h - 1 - x) * w + y) * 4
+                for c in 0..4u64 { pixels.push(out.pixels[from + c]) }
+            }
+        }
+        out = image.Image { w: h.to_u32(), h: w.to_u32(), pixels: pixels }
+    }
+    out
+}
+
+/// The picture at the chosen size and turn.
+fn dialled(source: str, bytes: [u8], tune: Tune) -> image.Image fails { Oops } {
+    let img: image.Image = load_image(source, bytes)?
+    if tune.size != 100 {
+        let w: u32 = std.num.max(img.w * tune.size.to_u32() / 100, 1)
+        let h: u32 = std.num.max(img.h * tune.size.to_u32() / 100, 1)
+        img = try { image.resample(img, w, h, .Lanczos)? } catch { _ => fail Oops { msg: "cannot resize this picture" } }
+    }
+    if tune.turn == 0 { img } else { turned(mut img, tune.turn) }
+}
+
+pub fn write_image(source: str, target: str, bytes: [u8], tune: Tune) -> Vec<u8> fails { Oops } {
+    let img: image.Image = dialled(source, bytes, tune)?
+    try {
+        match target {
+            "png" => image.png_encode(img)?
+            "jpg" => image.jpeg_encode(image.flatten_rgba(img, 0x00ff_ffff)?, jpeg_quality(tune))?
+            "webp" => image.webp_encode(img)?
+            "gif" => {
+                quantize(mut img)
+                image.gif_encode(img)?
+            }
+            "bmp" => image.bmp_encode(img)?
+            "tga" => image.tga_encode(img)?
+            "tiff" => image.tiff_encode(img)?
+            "qoi" => image.qoi_encode(img)?
+            "ppm" => image.ppm_encode(image.flatten_rgba(img, 0x00ff_ffff)?)?
+            "ico" => ico_file(img)?
+            _ => pictures_pdf([img], jpeg_quality(tune))?
+        }
+    } catch { _ => fail Oops { msg: "cannot write this image as $target" } }
+}
+
+/// One page the size of each picture, holding it as a JPEG.
+fn pictures_pdf(pictures: Vec<image.Image>, quality: u32) -> Vec<u8> fails { image.Error } {
+    let count: u64 = pictures.len()
+    let kids: str = ""
+    for p in 0..count { kids.push("${3 + p * 3} 0 R ") }
+    let objects: Vec<Vec<u8>> = []
+    objects.push(std.bytes.of_str("<< /Type /Catalog /Pages 2 0 R >>"))
+    objects.push(std.bytes.of_str("<< /Type /Pages /Kids [$kids] /Count $count >>"))
+    let p: u64 = 0
+    for img in pictures {
+        let w: u32 = img.w
+        let h: u32 = img.h
+        let jpeg: Vec<u8> = image.jpeg_encode(image.flatten_rgba(img, 0x00ff_ffff)?, quality)?
+        objects.push(std.bytes.of_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 $w $h] /Resources << /XObject << /Im0 ${4 + p * 3} 0 R >> >> /Contents ${5 + p * 3} 0 R >>"))
+        objects.push(pdf_stream("/Type /XObject /Subtype /Image /Width $w /Height $h /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode", jpeg.view_of()))
+        objects.push(pdf_stream("", std.bytes.of_str("q $w 0 0 $h 0 0 cm /Im0 Do Q").view_of()))
+        p += 1
+    }
+    pdf_file(objects)
+}
+
+/// An icon holds one PNG of at most 256 pixels a side.
+fn ico_file(img: image.Image) -> Vec<u8> fails { image.Error } {
+    let w: u32 = img.w
+    let h: u32 = img.h
+    let side: u32 = std.num.max(w, h)
+    let png: Vec<u8> = []
+    if side > 256 {
+        w = std.num.max(w * 256 / side, 1)
+        h = std.num.max(h * 256 / side, 1)
+        png = image.png_encode(image.resample(img, w, h, .Lanczos)?)?
+    } else {
+        png = image.png_encode(img)?
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u16_le(0)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_byte((w % 256).to_u8())
+    out.push_byte((h % 256).to_u8())
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_u16_le(1)
+    out.push_u16_le(32)
+    out.push_u32_le(png.len().to_u32())
+    out.push_u32_le(22)
+    out.push_bytes(png.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn le32(b: [u8], at: u64) -> u64 {
+    b[at].to_u64() + b[at + 1].to_u64() * 256 + b[at + 2].to_u64() * 65536 + b[at + 3].to_u64() * 16777216
+}
+
+/// The largest picture in an icon file, stored either as PNG or as a headerless BMP.
+fn ico_image(b: [u8]) -> image.Image fails { Oops } {
+    if b.len < 22 || b[2] != 1 { fail Oops { msg: "not an icon file" } }
+    let count: u64 = b[4].to_u64() + b[5].to_u64() * 256
+    let best: u64 = 0
+    let best_side: u64 = 0
+    for i in 0..count {
+        let at: u64 = 6 + i * 16
+        if at + 16 > b.len { break }
+        let side: u64 = if b[at] == 0 { 256 } else { b[at].to_u64() }
+        if side > best_side {
+            best_side = side
+            best = at
+        }
+    }
+    if best == 0 { fail Oops { msg: "empty icon file" } }
+    let size: u64 = le32(b, best + 8)
+    let start: u64 = le32(b, best + 12)
+    if start + size > b.len || size < 40 { fail Oops { msg: "damaged icon file" } }
+    let data: [u8] = b[start..start + size]
+    let picture: Vec<u8> = []
+    if data[0] == 0x89 {
+        picture = data.to_vec()
+    } else {
+        // A DIB: add the BMP file header and halve the height (it counts the mask too).
+        let bits: u64 = data[14].to_u64()
+        let colors: u64 = if bits <= 8 { 1 << bits } else { 0 }
+        let head: std.bytes.Bytes = std.bytes.Bytes.new()
+        head.push_str("BM")
+        head.push_u32_le((14 + size).to_u32())
+        head.push_u32_le(0)
+        head.push_u32_le((54 + colors * 4).to_u32())
+        head.push_bytes(data[0..8])
+        head.push_u32_le((le32(data, 8) / 2).to_u32())
+        head.push_bytes(data[12..size])
+        picture = std.bytes.Bytes.into_vec(move head)
+    }
+    try { image.decode(picture.view_of(), image.Caps.default())? } catch { _ => fail Oops { msg: "cannot decode this icon" } }
+}
+
+// ---- compression and archives ----
+
+/// One file inside an archive.
+struct Item {
+    path: str
+    data: Vec<u8>
+}
+
+fn compress(format: str, bytes: [u8]) -> Vec<u8> fails { Oops } {
+    match format {
+        "gz" => std.compress.gzip.compress(bytes)
+        "zst" => std.compress.zstd.compress(bytes)
+        "br" => brotli.compress(bytes)
+        "lz4" => lz4.compress_frame(bytes)
+        _ => fail Oops { msg: "cannot compress as $format" }
+    }
+}
+
+pub fn decompress(format: str, bytes: [u8]) -> Vec<u8> fails { Oops } {
+    try {
+        match format {
+            "gz" => std.compress.gzip.decompress(bytes, MAX_UNPACKED)?
+            "zst" => std.compress.zstd.decompress(bytes, MAX_UNPACKED)?
+            "br" => brotli.decompress(bytes, MAX_UNPACKED)?
+            "lz4" => lz4.decompress_frame(bytes, MAX_UNPACKED)?
+            _ => xz.decompress(bytes, MAX_UNPACKED)?
+        }
+    } catch { _ => fail Oops { msg: "cannot unpack this $format file" } }
+}
+
+fn read_tar(bytes: [u8]) -> Vec<Item> fails { Oops } {
+    let items: Vec<Item> = []
+    let path: str = ""
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    let keep: bool = false
+    try {
+        let r = tar.Reader.new()
+        r.push(bytes)
+        loop {
+            match r.next()? {
+                .Entry(h) => {
+                    path = h.path.clone()
+                    keep = h.kind is .Regular
+                    data.clear()
+                }
+                .Data { at, len } => data.push_bytes(r.buffer()[at..at + len])
+                .EntryEnd => if keep { items.push(Item { path: path.clone(), data: data.view_of().to_vec() }) }
+                .NeedMore | .End => break
+            }
+        }
+        r.expect_end()?
+    } catch { _ => fail Oops { msg: "not a readable tar archive" } }
+    items
+}
+
+fn read_zip(bytes: [u8]) -> Vec<Item> fails { Oops } {
+    let items: Vec<Item> = []
+    try {
+        let opts = zip.Options.default()
+        let archive = zip.Archive.from_bytes_with(bytes, opts)?
+        let entries = archive.entries()
+        for i in 0..entries.len {
+            let path: str = entries[i].path.clone()
+            if !path.ends_with("/") { items.push(Item { path: move path, data: archive.bytes_at(i, opts)? }) }
+        }
+    } catch { _ => fail Oops { msg: "not a readable zip (encrypted or damaged?)" } }
+    items
+}
+
+fn write_tar(items: Vec<Item>) -> Vec<u8> fails { Oops } {
+    let out: Vec<u8> = []
+    try {
+        let w = tar.Writer.new()
+        for item in items { w.write_entry(tar.Header.file(item.path, item.data.len()), item.data.view_of(), mut out)? }
+        w.finish(mut out)?
+    } catch { _ => fail Oops { msg: "cannot write the tar archive" } }
+    out
+}
+
+fn write_archive(format: str, items: Vec<Item>) -> Vec<u8> fails { Oops } {
+    if format == "zip" {
+        let archive = zip.Archive.new()
+        for item in items {
+            try { archive.put(item.path, item.data.view_of(), .Deflated)? } catch { _ => fail Oops { msg: "cannot add ${item.path} to the zip" } }
+        }
+        return zip.Archive.to_bytes(archive)
+    }
+    let tarred: Vec<u8> = write_tar(items)?
+    if format == "tar" { tarred } else { compress(format[4..format.len()], tarred.view_of())? }
+}
+
+/// Repacks one archive format as another.
+pub fn repack(source: str, target: str, bytes: [u8]) -> Vec<u8> fails { Oops } {
+    // 7z and rar arrive here already turned into a tar by the engine.
+    let items: Vec<Item> = if source == "zip" {
+        read_zip(bytes)?
+    } else if source == "tar" {
+        read_tar(bytes)?
+    } else {
+        read_tar(decompress(source[4..source.len()], bytes)?.view_of())?
+    }
+    write_archive(target, items)?
+}
+
+/// Puts a single file into a new archive, or compresses it.
+pub fn wrap_file(name: str, target: str, bytes: [u8]) -> Vec<u8> fails { Oops } {
+    if archive_out().contains(target) {
+        write_archive(target, [Item { path: name.clone(), data: bytes.to_vec() }])?
+    } else {
+        compress(target, bytes)?
+    }
+}
+
+test "archives repack without losing files" {
+    let zipped: Vec<u8> = wrap_file("a.txt", "zip", std.bytes.of_str("payload").view_of()) ?? []
+    for fmt in archive_out() {
+        if fmt == "zip" { continue }
+        let other: Vec<u8> = repack("zip", fmt, zipped.view_of()) ?? []
+        let back: Vec<u8> = repack(fmt, "tar", other.view_of()) ?? []
+        assert std.text.from_utf8_lossy(back.view_of()).contains("payload")
+    }
+}
+
+test "single files compress and unpack" {
+    for fmt in single_out() {
+        let packed: Vec<u8> = wrap_file("a", fmt, std.bytes.of_str("hello hello hello").view_of()) ?? []
+        let plain: Vec<u8> = decompress(fmt, packed.view_of()) ?? []
+        assert std.text.from_utf8_lossy(plain.view_of()) == "hello hello hello"
+    }
+}
+
+test "every image target decodes back" {
+    let svg_src: str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"8\"><rect width=\"8\" height=\"8\" fill=\"red\"/></svg>"
+    let png: Vec<u8> = write_image("svg", "png", std.bytes.of_str(svg_src).view_of(), Tune {}) ?? []
+    for target in image_out() {
+        // AVIF goes through ffmpeg, in the engine.
+        if target == "avif" { continue }
+        let made: Vec<u8> = write_image("png", target, png.view_of(), Tune {}) ?? []
+        let back: Vec<u8> = write_image(target, "png", made.view_of(), Tune {}) ?? []
+        assert !back.is_empty()
+    }
+}

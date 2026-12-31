@@ -1,0 +1,452 @@
+namespace conv
+
+// Everything the app asks of Windows, declared and written in Blood: the window
+// icon, title bar and file drop, the standard dialogs, sounds and launching.
+
+@repr(C) struct ConsoleOptions {
+    mode: i32
+    use_show: i32
+    show: u16
+}
+
+@repr(C) struct SystemTime {
+    year: u16
+    month: u16
+    weekday: u16
+    day: u16
+    hour: u16
+    minute: u16
+    second: u16
+    millis: u16
+}
+
+@repr(C) struct FileTime {
+    low: u32
+    high: u32
+}
+
+/// OPENFILENAMEW
+@repr(C) struct OpenName {
+    size: u32
+    owner: u64
+    instance: u64
+    filter: u64
+    custom_filter: u64
+    max_custom: u32
+    filter_index: u32
+    file: u64
+    max_file: u32
+    file_title: u64
+    max_title: u32
+    initial_dir: u64
+    title: u64
+    flags: u32
+    name_at: u16
+    ext_at: u16
+    def_ext: u64
+    data: u64
+    hook: u64
+    template: u64
+    reserved: u64
+    reserved2: u32
+    flags2: u32
+}
+
+/// BROWSEINFOW
+@repr(C) struct Browse {
+    owner: u64
+    root: u64
+    shown_name: u64
+    title: u64
+    flags: u32
+    proc: u64
+    param: u64
+    image: i32
+}
+
+@repr(C) struct Area {
+    left: i32
+    top: i32
+    right: i32
+    bottom: i32
+}
+
+pub extern service Frame {
+    fn style_of(window: u64, index: i32) -> u64 = "GetWindowLongPtrW"
+    fn set_style(window: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW"
+    fn outer(window: u64, mut area: Area) -> i32 = "GetWindowRect"
+    fn inner(window: u64, mut area: Area) -> i32 = "GetClientRect"
+    fn work_area(action: u32, size: u32, mut area: Area, flags: u32) -> i32 = "SystemParametersInfoW"
+    fn dpi(window: u64) -> u32 = "GetDpiForWindow"
+    fn place(window: u64, after: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos"
+}
+
+pub extern service Kernel {
+    fn module(name: u64) -> u64 = "GetModuleHandleW"
+    fn library(@ptr name: [u16]) -> u64 = "LoadLibraryW"
+    fn proc_address(dll: u64, @ptr name: [u8]) -> u64 = "GetProcAddress"
+    fn console_window() -> u64 = "GetConsoleWindow"
+    fn local_time(mut out: SystemTime) = "GetLocalTime"
+    fn to_file_time(time: SystemTime, mut out: FileTime) -> i32 = "SystemTimeToFileTime"
+    fn process_id() -> u32 = "GetCurrentProcessId"
+    fn attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+    fn alloc(flags: u32, bytes: u64) -> u64 = "GlobalAlloc"
+    fn free(block: u64) -> u64 = "GlobalFree"
+    fn copy_in(to: u64, @ptr from: [u16], bytes: u64) = "RtlMoveMemory"
+}
+
+pub extern service Direct {
+    @indirect fn alloc_console(fp: u64, mut options: ConsoleOptions, mut result: i32) -> i32
+}
+
+pub extern service KernelRead {
+    fn copy_out(@ptr mut to: [u16], from: u64, bytes: u64) = "RtlMoveMemory"
+}
+
+pub extern service User {
+    fn find_window(parent: u64, after: u64, class_name: u64, @ptr title: [u16]) -> u64 = "FindWindowExW"
+    fn window_process(window: u64, mut id: u32) -> u32 = "GetWindowThreadProcessId"
+    fn load_image(instance: u64, id: u64, kind: u32, w: i32, h: i32, flags: u32) -> u64 = "LoadImageW"
+    fn send(window: u64, message: u32, w: u64, l: u64) -> u64 = "SendMessageW"
+    fn post(window: u64, message: u32, w: u64, l: u64) -> i32 = "PostMessageW"
+    fn set_timer(window: u64, id: u64, millis: u32, proc: std.ffi.CFn<u64>) -> u64 = "SetTimer"
+    fn kill_timer(window: u64, id: u64) -> i32 = "KillTimer"
+    fn set_prop(window: u64, @ptr name: [u16], value: u64) -> i32 = "SetPropW"
+    fn take_prop(window: u64, @ptr name: [u16]) -> u64 = "RemovePropW"
+    fn open_clipboard(owner: u64) -> i32 = "OpenClipboard"
+    fn clipboard(format: u32) -> u64 = "GetClipboardData"
+    fn close_clipboard() -> i32 = "CloseClipboard"
+}
+
+pub extern service Shell {
+    fn accept_drops(window: u64, accept: i32) = "DragAcceptFiles"
+    fn dropped(drop: u64, index: u32, @ptr mut path: [u16], room: u32) -> u32 = "DragQueryFileW"
+    fn finish_drop(drop: u64) = "DragFinish"
+    fn run(owner: u64, @ptr verb: [u16], @ptr file: [u16], @ptr args: [u16], folder: u64, show: i32) -> u64 = "ShellExecuteW"
+    fn browse(mut info: Browse) -> u64 = "SHBrowseForFolderW"
+    fn path_of(list: u64, @ptr mut path: [u16]) -> i32 = "SHGetPathFromIDListW"
+    fn set_subclass(window: u64, proc: std.ffi.CFn<u64>, id: u64, data: u64) -> i32 = "SetWindowSubclass"
+    fn pass_on(window: u64, message: u32, w: u64, l: u64) -> u64 = "DefSubclassProc"
+}
+
+pub extern service Extra {
+    fn caption(window: u64, attribute: u32, mut value: u32, size: u32) -> i32 = "DwmSetWindowAttribute"
+    fn open_dialog(mut name: OpenName) -> i32 = "GetOpenFileNameW"
+    fn com_start(reserved: u64, model: u32) -> i32 = "CoInitializeEx"
+    fn com_free(block: u64) = "CoTaskMemFree"
+    fn play(@ptr wave: [u8], module: u64, flags: u32) -> i32 = "PlaySoundA"
+}
+
+extern service Thunks {
+    @c_symbol("conv_wndproc") fn wndproc() -> std.ffi.CFn<u64>
+    @c_symbol("conv_timerproc") fn timerproc() -> std.ffi.CFn<u64>
+}
+
+// ---- text ----
+
+/// UTF-16 with a closing NUL, as Windows wants it.
+pub fn wide(text: str) -> Vec<u16> {
+    let out: Vec<u16> = []
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c: u32 = bytes[i].to_u32()
+        let code: u32 = c
+        let used: u64 = 1
+        if c >= 0xF0 && i + 3 < bytes.len() {
+            code = (c % 8) * 262144 + (bytes[i + 1].to_u32() % 64) * 4096 + (bytes[i + 2].to_u32() % 64) * 64 + bytes[i + 3].to_u32() % 64
+            used = 4
+        } else if c >= 0xE0 && i + 2 < bytes.len() {
+            code = (c % 16) * 4096 + (bytes[i + 1].to_u32() % 64) * 64 + bytes[i + 2].to_u32() % 64
+            used = 3
+        } else if c >= 0xC0 && i + 1 < bytes.len() {
+            code = (c % 32) * 64 + bytes[i + 1].to_u32() % 64
+            used = 2
+        }
+        if code >= 0x10000 {
+            let rest: u32 = code - 0x10000
+            out.push((0xD800 + rest / 1024).to_u16())
+            out.push((0xDC00 + rest % 1024).to_u16())
+        } else {
+            out.push(code.to_u16())
+        }
+        i += used
+    }
+    out.push(0)
+    out
+}
+
+fn put_utf8(mut out: Vec<u8>, code: u32) {
+    if code < 0x80 {
+        out.push(code.to_u8())
+    } else if code < 0x800 {
+        out.push((0xC0 + code / 64).to_u8())
+        out.push((0x80 + code % 64).to_u8())
+    } else if code < 0x10000 {
+        out.push((0xE0 + code / 4096).to_u8())
+        out.push((0x80 + code / 64 % 64).to_u8())
+        out.push((0x80 + code % 64).to_u8())
+    } else {
+        out.push((0xF0 + code / 262144).to_u8())
+        out.push((0x80 + code / 4096 % 64).to_u8())
+        out.push((0x80 + code / 64 % 64).to_u8())
+        out.push((0x80 + code % 64).to_u8())
+    }
+}
+
+/// The text before the first NUL at or after `from`, and where the next one starts.
+fn narrow(buf: Vec<u16>, from: u64) -> (str, u64) {
+    let out: Vec<u8> = []
+    let i: u64 = from
+    while i < buf.len() && buf[i] != 0 {
+        let c: u32 = buf[i].to_u32()
+        if c >= 0xD800 && c < 0xDC00 && i + 1 < buf.len() {
+            put_utf8(mut out, 0x10000 + (c - 0xD800) * 1024 + (buf[i + 1].to_u32() - 0xDC00))
+            i += 2
+        } else {
+            put_utf8(mut out, c)
+            i += 1
+        }
+    }
+    (std.text.from_utf8_lossy(out.view_of()), i + 1)
+}
+
+fn zeros(n: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for _ in 0..n { out.push(0) }
+    out
+}
+
+// ---- the window ----
+
+/// Makes the window exactly that size, in the middle of the screen, and takes
+/// away resizing and maximising so it cannot be stretched.
+fn fit_window(window: u64) needs { Frame } {
+    // -16 is the style; 0x40000 is the sizing border and 0x10000 the maximise box.
+    let style: u64 = Frame.style_of(window, -16)
+    let less: u64 = (if style / 0x40000 % 2 == 1 { 0x40000 } else { 0 }) + (if style / 0x10000 % 2 == 1 { 0x10000 } else { 0 })
+    let _ = Frame.set_style(window, -16, style - less)
+    // 0x37: keep position, size, order and focus; only apply the new frame.
+    let _ = Frame.place(window, 0, 0, 0, 0, 0, 0x37)
+    let outer: Area = Area { left: 0, top: 0, right: 0, bottom: 0 }
+    let inner: Area = Area { left: 0, top: 0, right: 0, bottom: 0 }
+    let screen: Area = Area { left: 0, top: 0, right: 0, bottom: 0 }
+    let _ = Frame.outer(window, mut outer)
+    let _ = Frame.inner(window, mut inner)
+    let _ = Frame.work_area(0x30, 0, mut screen, 0)
+    let dpi: i32 = Frame.dpi(window).to_i32()
+    // A screen too small for the machine gets the stacked layout instead.
+    let w: i32 = std.num.min(WIDE * dpi / 96 + (outer.right - outer.left) - inner.right, screen.right - screen.left)
+    let h: i32 = std.num.min(HIGH * dpi / 96 + (outer.bottom - outer.top) - inner.bottom, screen.bottom - screen.top)
+    let x: i32 = screen.left + (screen.right - screen.left - w) / 2
+    let y: i32 = screen.top + (screen.bottom - screen.top - h) / 2
+    let _ = Frame.place(window, 0, x, y, w, h, 0x14)
+}
+
+/// The window of this program that is called "Converter", or 0.
+pub fn own_window() -> u64 needs { Kernel, User } {
+    let title: Vec<u16> = wide("Converter")
+    let mine: u32 = Kernel.process_id()
+    let at: u64 = 0
+    for _ in 0..20 {
+        at = User.find_window(0, at, 0, title.view_of())
+        if at == 0 { break }
+        let owner: u32 = 0
+        let _ = User.window_process(at, mut owner)
+        if owner == mine { return at }
+    }
+    0
+}
+
+/// Messages of the app's window: remembers a drop and tells the app with F8.
+@c_fn("conv_wndproc")
+pub fn wndproc(window: u64, message: u32, w: u64, l: u64, id: u64, data: u64) -> u64 needs { User, Shell } {
+    if message == 0x233 {
+        let name: Vec<u16> = wide("conv.drop")
+        let _ = User.set_prop(window, name.view_of(), w)
+        let _ = User.post(window, 0x100, 0x77, 1)
+        let _ = User.post(window, 0x101, 0x77, 0xC0000001)
+        return 0
+    }
+    Shell.pass_on(window, message, w, l)
+}
+
+/// Runs shortly after the window opens: icon, title bar, drag and drop.
+@c_fn("conv_timerproc")
+pub fn timerproc(unused: u64, message: u32, timer: u64, time: u32) needs { Kernel, User, Shell, Extra, Frame, Thunks } {
+    let window: u64 = own_window()
+    if window == 0 { return }
+    let _ = User.kill_timer(0, timer)
+    let me: u64 = Kernel.module(0)
+    let big: u64 = User.load_image(me, 1, 1, 48, 48, 0)
+    let little: u64 = User.load_image(me, 1, 1, 20, 20, 0)
+    if big != 0 { let _ = User.send(window, 0x80, 1, big) }
+    if little != 0 { let _ = User.send(window, 0x80, 0, little) }
+    // Colours are written blue, green, red.
+    let dark: u32 = 0
+    let back: u32 = 0xE1E7E9
+    let ink: u32 = 0x201D1B
+    let _ = Extra.caption(window, 20, mut dark, 4)
+    let _ = Extra.caption(window, 35, mut back, 4)
+    let _ = Extra.caption(window, 36, mut ink, 4)
+    fit_window(window)
+    Shell.accept_drops(window, 1)
+    let _ = Shell.set_subclass(window, Thunks.wndproc(), 1, 0)
+    // F9 tells the app that the window is up.
+    let _ = User.post(window, 0x100, 0x78, 1)
+    let _ = User.post(window, 0x101, 0x78, 0xC0000001)
+}
+
+/// Call once before the window opens.
+pub fn hook_window() needs { User, Thunks } {
+    let _ = User.set_timer(0, 0, 40, Thunks.timerproc())
+}
+
+/// Children of a windowed program open their own console. Owning one that has no
+/// window (Windows 11 24H2 and later) lets ffmpeg and tar share it instead.
+pub fn hidden_console() needs { Kernel, Direct, std.Unsafe } {
+    let dll: Vec<u16> = wide("kernel32.dll")
+    let name: Vec<u8> = std.bytes.of_str("AllocConsoleWithOptions\0")
+    let at: u64 = Kernel.proc_address(Kernel.library(dll.view_of()), name.view_of())
+    if at == 0 || Kernel.console_window() != 0 { return }
+    let options: ConsoleOptions = ConsoleOptions { mode: 2, use_show: 0, show: 0 }
+    let result: i32 = 0
+    let _ = Direct.alloc_console(at, mut options, mut result)
+}
+
+/// Days since 1 January 1601 by the local clock, and the time as "14:05".
+pub fn windows_clock() -> (u64, str) needs { Kernel } {
+    let t: SystemTime = SystemTime { year: 0, month: 0, weekday: 0, day: 0, hour: 0, minute: 0, second: 0, millis: 0 }
+    let f: FileTime = FileTime { low: 0, high: 0 }
+    Kernel.local_time(mut t)
+    let _ = Kernel.to_file_time(t, mut f)
+    let day: u64 = (f.high.to_u64() * 4294967296 + f.low.to_u64()) / 864000000000
+    let h: str = "${t.hour}"
+    let m: str = "${t.minute}"
+    if t.hour < 10 { h = "0${t.hour}" }
+    if t.minute < 10 { m = "0${t.minute}" }
+    (day, "$h:$m")
+}
+
+// ---- files from the user ----
+
+/// Every file of a drop or clipboard handle; folders are skipped.
+fn files_of(drop: u64) -> Vec<str> needs { Kernel, Shell } {
+    let out: Vec<str> = []
+    let path: Vec<u16> = zeros(2048)
+    let count: u32 = Shell.dropped(drop, 0xFFFFFFFF, mut path, 0)
+    for i in 0..count {
+        if Shell.dropped(drop, i, mut path, 2048) == 0 { continue }
+        if Kernel.attributes(path.view_of()) % 32 >= 16 { continue }
+        let (name, _next) = narrow(path, 0)
+        out.push(name.clone())
+    }
+    out
+}
+
+pub fn dropped_files() -> Vec<str> needs { Kernel, User, Shell } {
+    let window: u64 = own_window()
+    if window == 0 { return [] }
+    let name: Vec<u16> = wide("conv.drop")
+    let drop: u64 = User.take_prop(window, name.view_of())
+    if drop == 0 { return [] }
+    let files: Vec<str> = files_of(drop)
+    Shell.finish_drop(drop)
+    files
+}
+
+pub fn copied_files() -> Vec<str> needs { Kernel, User, Shell } {
+    if User.open_clipboard(0) == 0 { return [] }
+    let drop: u64 = User.clipboard(15)
+    let files: Vec<str> = if drop == 0 { [] } else { files_of(drop) }
+    let _ = User.close_clipboard()
+    files
+}
+
+fn block_of(text: Vec<u16>) -> u64 needs { Kernel } {
+    let at: u64 = Kernel.alloc(0x40, text.len() * 2)
+    Kernel.copy_in(at, text.view_of(), text.len() * 2)
+    at
+}
+
+/// The Open dialog. `ext` puts one kind of file first; "" shows everything.
+pub fn choose_files(owner: u64, ext: str) -> Vec<str> needs { Kernel, KernelRead, Extra } {
+    // The filter is pairs of NUL-terminated strings, closed by one more NUL.
+    let filter: Vec<u16> = []
+    let pairs: Vec<str> = if ext.is_empty() { ["All files", "*.*"] } else { ["$ext files", "*.$ext", "All files", "*.*"] }
+    for p in pairs {
+        for c in wide(p) { filter.push(c) }
+    }
+    filter.push(0)
+    let room: u64 = 32768
+    let buf: Vec<u16> = zeros(room)
+    let filter_at: u64 = block_of(filter)
+    let title_at: u64 = block_of(wide("Choose files to convert"))
+    let file_at: u64 = Kernel.alloc(0x40, room * 2)
+    let name: OpenName = OpenName {
+        size: 152, owner: owner, instance: 0, filter: filter_at, custom_filter: 0, max_custom: 0, filter_index: 1,
+        file: file_at, max_file: room.to_u32(), file_title: 0, max_title: 0, initial_dir: 0, title: title_at,
+        flags: 0x81208, name_at: 0, ext_at: 0, def_ext: 0, data: 0, hook: 0, template: 0, reserved: 0, reserved2: 0, flags2: 0,
+    }
+    let out: Vec<str> = []
+    if Extra.open_dialog(mut name) != 0 {
+        KernelRead.copy_out(mut buf, file_at, room * 2)
+        // One file comes as a full path; several as the folder, then each name.
+        let (first, next) = narrow(buf, 0)
+        let at: u64 = next
+        while at < room && buf[at] != 0 {
+            let (file, after) = narrow(buf, at)
+            out.push("$first\\$file")
+            at = after
+        }
+        if out.is_empty() { out.push(first.clone()) }
+    }
+    let _ = Kernel.free(filter_at)
+    let _ = Kernel.free(title_at)
+    let _ = Kernel.free(file_at)
+    out
+}
+
+/// The folder dialog, then every file directly inside the chosen folder.
+pub fn choose_folder(owner: u64) -> Vec<str> needs { Kernel, Shell, Extra, std.sys.Fs } {
+    let _ = Extra.com_start(0, 2)
+    let title_at: u64 = block_of(wide("Convert every file in this folder"))
+    let info: Browse = Browse { owner: owner, root: 0, shown_name: 0, title: title_at, flags: 0x41, proc: 0, param: 0, image: 0 }
+    let list: u64 = Shell.browse(mut info)
+    let _ = Kernel.free(title_at)
+    if list == 0 { return [] }
+    let path: Vec<u16> = zeros(2048)
+    let found: i32 = Shell.path_of(list, mut path)
+    Extra.com_free(list)
+    if found == 0 { return [] }
+    let (folder, _next) = narrow(path, 0)
+    let entries: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(folder)
+    let out: Vec<str> = []
+    let .Some(all) = entries else { return out }
+    for e in all {
+        let full: str = "$folder\\${e.name}"
+        if Kernel.attributes(wide(full).view_of()) % 32 < 16 && !e.hidden { out.push(full.clone()) }
+    }
+    out
+}
+
+// ---- launching ----
+
+fn launch(file: str, args: str, show: i32) -> bool needs { Shell } {
+    let verb: Vec<u16> = wide("open")
+    let target: Vec<u16> = wide(file)
+    let rest: Vec<u16> = wide(args)
+    Shell.run(0, verb.view_of(), target.view_of(), rest.view_of(), 0, show) > 32
+}
+
+/// Starts another copy of this program without waiting for it.
+pub fn launch_self(own: str, args: Vec<str>) -> bool needs { Shell } {
+    let line: str = ""
+    for a in args { line.push("\"$a\" ") }
+    launch(own, line, 1)
+}
+
+/// Opens Explorer with `path` selected.
+pub fn show_in_explorer(path: str) needs { Shell } {
+    let _ = launch("explorer.exe", "/select,\"${path.replace("/", "\\")}\"", 1)
+}

@@ -1,0 +1,32 @@
+namespace conv
+
+// What the app asks of the computer it runs on. platform/<os>/desk.blood answers
+// for each system; everything else in src/ is the same everywhere.
+
+/// The size of the window's inside: the window is the machine.
+pub const WIDE: i32 = 1056
+pub const HIGH: i32 = 592
+
+pub service Desk {
+    /// The user's home folder.
+    fn home() -> str
+    /// Days since a fixed date by the local clock, and the time as "14:05".
+    fn local_now() -> (u64, str)
+    /// Plays a WAV without waiting for it.
+    fn play(which: u64, wave: [u8])
+    /// Shows the Open dialog. HOW is files, files:EXT or folder.
+    fn choose(how: str) -> Vec<str>
+    /// Shows a file in the file manager.
+    fn reveal(path: str)
+    fn clipboard_files() -> Vec<str>
+    /// Files dropped on the window since the last call.
+    fn take_drop() -> Vec<str>
+    /// Starts another copy of this program without waiting for it.
+    fn start_self(own: str, args: Vec<str>) -> bool
+    /// Call once before the window opens.
+    fn prepare_window()
+    /// Keeps helper programs from flashing console windows.
+    fn quiet_console()
+    /// Whether the system says when the window is up (it sends F9).
+    fn wakes() -> bool
+}

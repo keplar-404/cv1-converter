@@ -1,0 +1,1284 @@
+namespace conv
+
+// The window is a small machine, the CV-1: a slot for files, a green screen,
+// format keys, dials and one big button.
+
+@derive(Copy, Eq) enum Msg {
+    Files
+    Folder
+    Paste
+    Dropped
+    Woke
+    Remove(u64)
+    Clear
+    Key(u64)
+    Cat(u64)
+    Step(u64)
+    Quality
+    Size
+    Turn
+    Join
+    Go
+    Zip
+    Stop
+    Open
+    Fresh
+    Again
+    Retry
+    RevealRow(u64)
+    RevealPast(u64)
+    Forget
+    Screen(u64)
+    Mute
+    Hold(u64)
+    Letgo(u64)
+    Quit
+    Poll
+    Tick
+    /// Choose formats for one file.
+    Pick(u64)
+    All
+    Move(u64)
+    Roll(u64)
+    Nothing
+}
+
+/// One finished conversion, remembered between runs.
+struct Past {
+    day: u64
+    path: str
+    size: str
+    time: str
+}
+
+struct State {
+    own: str = ""
+    files: Vec<str> = []
+    sizes: Vec<str> = []
+    /// The formats on the keys: those of the chosen file, or shared by all.
+    targets: Vec<str> = []
+    common: Vec<str> = []
+    /// The format on the screen; "" when the files have different ones.
+    pick: str = ""
+    /// The format chosen for each file.
+    picks: Vec<str> = []
+    /// 0 sets every file at once, i + 1 sets file i only.
+    focus: u64 = 0
+    /// The first file printed on the sheet.
+    from: u64 = 0
+    group: str = ""
+    /// 0 convert, 1 log, 2 specs, 3 keys.
+    screen: u64 = 0
+    /// "" when idle, "pick" while a dialog is open, "job" while converting.
+    busy: str = ""
+    job: str = ""
+    total: u64 = 0
+    done_in: Vec<str> = []
+    done: Vec<str> = []
+    failed_in: Vec<str> = []
+    failed: Vec<str> = []
+    note: str = ""
+    history: Vec<Past> = []
+    today: u64 = 0
+    // dials
+    quality: u64 = 0
+    size: u64 = 100
+    turn: u64 = 0
+    joined: bool = false
+    quiet: bool = false
+    // motion
+    frame: u64 = 0
+    /// The frame at which the current scene began.
+    since: u64 = 0
+    ticking: bool = false
+    /// The job has reported; the animation is allowed to finish.
+    landed: bool = false
+    part: f32 = 0.0
+    /// How much paper is out of the slot, in points.
+    feed: f32 = 0.0
+    /// Files drawn back into the slot during a job.
+    gone: f32 = 0.0
+    shake: Spring = Spring {}
+    press: Spring = Spring {}
+    key: Spring = Spring {}
+    /// The button the mouse is holding down, or 0.
+    held: u64 = 0
+    /// The last button pushed, and when, so that a quick tap is still seen.
+    tapped: u64 = 0
+    tapped_at: u64 = 0
+    noises: Vec<Vec<u8>> = []
+}
+
+const LCD_H: f32 = 270.0
+
+// ---- what the machine is doing ----
+
+/// 0 empty, 1 ready, 2 working, 3 done, 4 jammed.
+fn stage(s: State) -> u64 {
+    if s.busy == "job" { 2 }
+    else if !s.failed.is_empty() { 4 }
+    else if !s.done.is_empty() { 3 }
+    else if s.files.is_empty() { 0 }
+    else { 1 }
+}
+
+/// The formats every chosen file can become.
+fn common_targets(files: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = targets(ext_of(files.get_cloned(0) ?? ""))
+    for i in 1..files.len() {
+        let these: Vec<str> = targets(ext_of(files.get_cloned(i) ?? ""))
+        let kept: Vec<str> = []
+        for t in out { if these.contains(t) { kept.push(t.clone()) } }
+        out = kept
+    }
+    out
+}
+
+fn family(target: str) -> str {
+    if data_in().contains(target) { "DATA" }
+    else if doc_out().contains(target) { "DOCUMENT" }
+    else if image_out().contains(target) { "IMAGE" }
+    else if audio().contains(target) { "AUDIO" }
+    else if video().contains(target) { "VIDEO" }
+    else if subtitles().contains(target) { "SUBTITLE" }
+    else { "ARCHIVE" }
+}
+
+fn groups_of(list: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in list {
+        let g: str = family(t)
+        if !out.contains(g) { out.push(g.clone()) }
+    }
+    out
+}
+
+/// The format keys on show now.
+fn with_at(list: Vec<str>, at: u64, value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..list.len() { out.push(if i == at { value.clone() } else { list.get_cloned(i) ?? "" }) }
+    out
+}
+
+/// The format every file has, or "" when they differ.
+fn shared_pick(picks: Vec<str>) -> str {
+    let first: str = picks.get_cloned(0) ?? ""
+    for p in picks { if p != first { return "" } }
+    first
+}
+
+fn same_kind(files: Vec<str>) -> bool {
+    let first: str = ext_of(files.get_cloned(0) ?? "")
+    for f in files { if ext_of(f) != first { return false } }
+    true
+}
+
+/// Points the keys at one file (i + 1) or at all of them (0).
+fn focus_on(mut s: State, at: u64) {
+    s.focus = if at > s.files.len() { 0 } else { at }
+    if s.focus == 0 {
+        s.targets = s.common.clone()
+        s.pick = shared_pick(s.picks)
+    } else {
+        s.targets = targets(ext_of(s.files.get_cloned(s.focus - 1) ?? ""))
+        s.pick = s.picks.get_cloned(s.focus - 1) ?? ""
+        // Keep that file's line on the sheet.
+        if s.focus - 1 < s.from { s.from = s.focus - 1 }
+        if s.focus > s.from + 5 { s.from = s.focus - 5 }
+    }
+    s.group = family(if s.pick.is_empty() { s.targets.get_cloned(0) ?? "" } else { s.pick.clone() })
+}
+
+fn offered(s: State) -> Vec<str> {
+    if s.joined {
+        return if join_kind(s.files) == "pictures" { ["pdf"] } else { doc_out() }
+    }
+    let out: Vec<str> = []
+    for t in s.targets { if family(t) == s.group { out.push(t.clone()) } }
+    out
+}
+
+fn all_pictures(files: Vec<str>) -> bool {
+    for f in files {
+        let e: str = ext_of(f)
+        if !(image_out().contains(e) || e == "svg") { return false }
+    }
+    !files.is_empty()
+}
+
+/// Whether the quality, size and turn dials do anything for these choices.
+fn dials(s: State) -> (bool, bool) {
+    let kinds: Vec<str> = ["jpg", "mp3", "m4a", "aac", "ogg", "opus", "mp4", "mkv", "mov", "webm"]
+    let lossy: bool = false
+    let picture: bool = false
+    for i in 0..s.files.len() {
+        let e: str = ext_of(s.files.get_cloned(i) ?? "")
+        let to: str = if s.joined { s.pick.clone() } else { s.picks.get_cloned(i) ?? "" }
+        let shot: bool = (image_out().contains(e) || e == "svg") && (image_out().contains(to) || to == "pdf")
+        if shot { picture = true }
+        if kinds.contains(to) || (shot && to == "pdf") { lossy = true }
+    }
+    (lossy, picture)
+}
+
+fn size_of(path: str) -> str needs { std.sys.Fs } {
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let bytes: u64 = match found {
+        .Some(info) => info.len
+        .None => return ""
+    }
+    if bytes < 1024 { "$bytes B" }
+    else if bytes < 1048576 { "${bytes / 1024} KB" }
+    else { "${bytes / 1048576}.${(bytes % 1048576) * 10 / 1048576} MB" }
+}
+
+fn play(s: State, which: u64) needs { Desk } {
+    if !s.quiet && which < s.noises.len() {
+        Desk.play(which, s.noises[which].view_of())
+    }
+}
+
+/// A new scene: restart its animation clock.
+fn enter(mut s: State) {
+    s.since = s.frame
+}
+
+fn settle(mut s: State) {
+    s.done_in = []
+    s.done = []
+    s.failed_in = []
+    s.failed = []
+    s.note = ""
+}
+
+fn load(mut s: State, files: Vec<str>) needs { std.sys.Fs, Desk } {
+    s.common = if files.is_empty() { [] } else { common_targets(files) }
+    s.sizes = []
+    for f in files { s.sizes.push(size_of(f)) }
+    s.files = files.clone()
+    // Files of one kind start together; a mixed pile starts file by file.
+    let alike: bool = same_kind(files)
+    s.picks = []
+    for f in files {
+        let own: Vec<str> = targets(ext_of(f))
+        s.picks.push(if alike { s.common.get_cloned(0) ?? "" } else { own.get_cloned(0) ?? "" })
+    }
+    s.from = 0
+    focus_on(mut s, if alike { 0 } else { 1 })
+    s.joined = false
+    settle(mut s)
+    s.screen = 0
+    enter(mut s)
+    // Print the new sheet from the start.
+    s.feed = 0.0
+    play(s, if files.is_empty() { 0 } else { 4 })
+}
+
+// ---- log ----
+
+fn history_path() -> str needs { Desk } {
+    let home: str = Desk.home()
+    "$home/.converter-history"
+}
+
+fn read_history(mut s: State) needs { std.sys.Fs, Desk } {
+    let lines: Vec<str> = lines_of(history_path())
+    s.history = []
+    let n: u64 = lines.len()
+    for i in 0..std.num.min(n, 40) {
+        let parts: Vec<str> = (lines.get_cloned(n - 1 - i) ?? "").split("\t")
+        let path: str = parts.get_cloned(1) ?? ""
+        if path.is_empty() { continue }
+        s.history.push(Past { day: std.num.parse_u64(parts.get_cloned(0) ?? "") ?? 0, path: move path, size: parts.get_cloned(2) ?? "", time: parts.get_cloned(3) ?? "" })
+    }
+}
+
+fn remember(mut s: State, outputs: Vec<str>) needs { std.sys.Fs, std.sys.Env, Desk } {
+    let (day, time) = Desk.local_now()
+    s.today = day
+    let kept: Vec<str> = lines_of(history_path())
+    let text: str = ""
+    for i in 0..kept.len() {
+        if i + 40 >= kept.len() { text.push("${kept.get_cloned(i) ?? ""}\n") }
+    }
+    for out in outputs { text.push("$day\t$out\t${size_of(out)}\t$time\n") }
+    write_text(history_path(), text)
+    read_history(mut s)
+}
+
+// ---- look ----
+
+const SHELL: u32 = 0xE9E7E1
+const EDGE: u32 = 0xCFCCC3
+const WHITE: u32 = 0xFFFFFF
+const INK: u32 = 0x1B1D20
+const MUTE: u32 = 0x55584F
+const TUBE: u32 = 0x14201A
+const GLOW: u32 = 0x8CF5B0
+const ORANGE: u32 = 0xFF5A1F
+const YELLOW: u32 = 0xFFC93C
+const DEAD: u32 = 0xDEDBD3
+const BAD: u32 = 0x8C1D18
+const FACE: u8 = 4u8
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+fn say(mut v: ui.View<Msg>, key: str, text: str, color: u32, size: f32) {
+    let st = v.style(ui.Style { color: .Some(rgb(color)), font: ui.Font.sized(size, FACE) })
+    v.text(key, text, st)
+}
+
+/// A colour a shade darker, for a key that is pushed in.
+fn dim(hex: u32, percent: u32) -> u32 {
+    (hex / 65536 % 256) * percent / 100 * 65536 + (hex / 256 % 256) * percent / 100 * 256 + (hex % 256) * percent / 100
+}
+
+/// A raised key: a solid lip under it that a press flattens. It does not light up.
+fn cap(mut v: ui.View<Msg>, fill: u32, ink: u32, size: f32, px: f32, py: f32, lip: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(fill)), hover_bg: .Some(rgb(dim(fill, 97))), pressed_bg: .Some(rgb(dim(fill, 88))), color: .Some(rgb(ink)), border: .Some(rgb(EDGE)), border_w: 1.0, radius: 11.0, pad: ui.Insets.xy(px, py), font: ui.Font.sized(size, FACE), text_align: .Some(.Center), shadow_blur: 1.0, shadow_dy: lip, shadow_alpha: 0.34 })
+}
+
+/// Whether the button `id` is down: held now, or tapped a moment ago.
+fn sunk(s: State, id: u64) -> bool {
+    s.held == id || (s.tapped == id && s.frame - s.tapped_at < 5)
+}
+
+/// Keeps the button just declared down while the mouse holds it, and does its job
+/// when the mouse lets go over it. (Blood drops the ordinary click once a press is
+/// tracked; the keyboard still uses that click.)
+fn holdable(mut v: ui.View<Msg>, id: u64, msg: Msg) {
+    v.on_drag({ e =>
+        let over: bool = e.x >= e.rect.x && e.x <= e.rect.x + e.rect.w && e.y >= e.rect.y - 8.0 && e.y <= e.rect.y + e.rect.h + 8.0
+        if e.kind == .Start { .Some(.Hold(id)) }
+        else if e.kind == .End && over { .Some(msg) }
+        else if e.kind == .End || e.kind == .Cancel { .Some(.Letgo(id)) }
+        else { .None }
+    })
+}
+
+/// A key that travels: it drops onto its base while pushed and springs back.
+fn push(mut v: ui.View<Msg>, s: State, id: u64, text: str, fill: u32, ink: u32, size: f32, px: f32, py: f32, lip: f32, w: ui.Sizing, msg: Msg) {
+    let down: bool = sunk(s, id)
+    v.col_ix(id, ui.Box { w: w }) { mut v =>
+        v.spacer("above", .Hug, .Fixed { pt: if down { lip } else { 0.0 } })
+        let st = cap(mut v, if down { dim(fill, 90) } else { fill }, ink, size, px, py, if down { 0.0 } else { lip })
+        v.button_box("key", text.clone(), w, .Hug, st, msg)
+        holdable(mut v, id, msg)
+        v.spacer("below", .Hug, .Fixed { pt: if down { 0.0 } else { lip } })
+    }
+}
+
+/// Cuts a long name in the middle so that it fits about `room` points.
+fn fit(name: str, room: f32) -> str {
+    let max: u64 = std.num.max((room / 8.0).to_u64(), 8)
+    if name.len() <= max || !name.is_ascii() { return name.clone() }
+    let tail: u64 = std.num.min(9, max / 3)
+    "${name[0..max - tail - 2]}..${name[name.len() - tail..name.len()]}"
+}
+
+/// The first `n` bytes of a plain text, for words that type themselves.
+fn typed(text: str, n: u64) -> str {
+    if n >= text.len() { text.clone() } else { "${text[0..n]}_" }
+}
+
+// ---- top plate ----
+
+fn lamp(s: State) -> (u32, str) {
+    if s.screen != 0 { return (0x2FCB6B, "ON") }
+    match stage(s) {
+        0 => (0x8D8A82, "IDLE")
+        1 => (0xFFB000, "READY")
+        2 => (if s.frame / 8 % 2 == 0 { 0xFFB000 } else { 0xC07000 }, "WORKING")
+        3 => (0x2FCB6B, "DONE")
+        _ => (if s.frame / 10 % 2 == 0 { 0xE5484D } else { 0x8C1D18 }, "CHECK")
+    }
+}
+
+fn plate(mut v: ui.View<Msg>, s: State, wide_enough: bool) {
+    v.row("plate", ui.Box { gap: 10.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+        if wide_enough { say(mut v, "name", "C O N V E R T E R   CV-1", INK, 13.0) }
+        v.row("modes", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+            let names: [str; 4] = ["CONVERT", "LOG", "SPECS", "KEYS"]
+            for i in 0..names.len() {
+                let on: bool = s.screen == i
+                push(mut v, s, 10 + i, names[i], if on { INK } else { DEAD }, if on { WHITE } else { INK }, 12.0, 12.0, 8.0, 3.0, .Hug, .Screen(i))
+            }
+        }
+        v.row("status", ui.Box { w: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            let (color, word) = lamp(s)
+            v.canvas("lamp", ui.Size { w: 20.0, h: 20.0 }, { mut c, _t => {
+                disc(mut c, 10.0, 10.0, 9.0, solid(color, 0.25))
+                disc(mut c, 10.0, 10.0, 5.5, solid(color, 1.0))
+            } })
+            v.col("word", ui.Box { w: .Fixed { pt: 74.0 } }) { mut v => say(mut v, "w", word.clone(), INK, 12.5) }
+            push(mut v, s, 2, if s.quiet { "SOUND OFF" } else { "SOUND ON" }, DEAD, INK, 11.0, 8.0, 6.0, 3.0, .Hug, .Mute)
+        }
+    }
+}
+
+// ---- the slot and its paper ----
+
+// The paper is printed like a till receipt: it is a window onto the bottom of the
+// sheet, so growing it feeds paper out of the slot and shrinking it draws the top
+// lines back inside. Every line has a fixed height so the length is exact.
+
+const PAPER_LINE: f32 = 27.0
+const PAPER_TEXT: f32 = 21.0
+const PAPER_SUM: f32 = 38.0
+const PAPER_EDGES: f32 = 24.0
+
+/// Lines of the sheet that are still outside the slot.
+fn listed(s: State) -> u64 {
+    std.num.min(s.files.len().saturating_sub(s.gone.to_u64()), 6)
+}
+
+fn extra(count: u64, max: u64) -> f32 { if count > max { PAPER_TEXT } else { 0.0 } }
+
+/// The height of the whole sheet as built.
+fn sheet_height(s: State) -> f32 {
+    match stage(s) {
+        0 => PAPER_EDGES + 8.0 + PAPER_TEXT + PAPER_TEXT + 42.0 + (if s.note.is_empty() { 0.0 } else { PAPER_TEXT })
+        1 => PAPER_EDGES + PAPER_LINE * std.num.min(s.files.len(), 5).to_f32() + PAPER_SUM
+        2 => PAPER_EDGES + PAPER_LINE * listed(s).to_f32() + PAPER_TEXT
+        3 => PAPER_EDGES + PAPER_TEXT + PAPER_LINE * std.num.min(s.done.len(), 5).to_f32() + extra(s.done.len(), 5) + PAPER_TEXT
+        _ => PAPER_EDGES + PAPER_TEXT + PAPER_LINE * (std.num.min(s.failed.len(), 2) + std.num.min(s.done.len(), 3)).to_f32() + PAPER_TEXT
+    }
+}
+
+/// How much of the sheet should be out: less the part of a line being swallowed.
+fn paper_goal(s: State) -> f32 {
+    let full: f32 = sheet_height(s)
+    if stage(s) != 2 { return full }
+    let left: f32 = std.f32.max(0.0, s.files.len().to_f32() - s.gone)
+    PAPER_EDGES + PAPER_LINE * std.f32.min(left, 5.0) + PAPER_TEXT
+}
+
+fn line(mut v: ui.View<Msg>, i: u64, h: f32, draw_line: |mut ui.View<Msg>| -> ()) {
+    v.row_ix(i, ui.Box { h: .Fixed { pt: h }, gap: 8.0, align: .Center }) { mut v => draw_line(mut v) }
+}
+
+fn file_line(mut v: ui.View<Msg>, s: State, name: str, room: f32, at: u64) {
+    let state: u64 = stage(s)
+    v.col("n", ui.Box { w: .Fill }) { mut v => say(mut v, "name", fit(name, room), INK, 13.0) }
+    if state >= 3 {
+        push(mut v, s, 300 + at, "SHOW", WHITE, INK, 11.0, 8.0, 3.0, 2.0, .Hug, .RevealRow(at))
+    } else {
+        let to: str = std.text.ascii_upper_str(s.picks.get(at) ?? "")
+        if state == 2 {
+            say(mut v, "to", "\u{2192} $to", MUTE, 11.5)
+            return
+        }
+        say(mut v, "size", s.sizes.get(at) ?? "", MUTE, 11.5)
+        // The yellow tag is this file's own format; press it to change it.
+        if !s.joined {
+            let on: bool = s.focus == at + 1
+            push(mut v, s, 600 + at, "\u{2192} $to", if on { YELLOW } else { WHITE }, INK, 11.0, 8.0, 3.0, 2.0, .Fixed { pt: 86.0 }, .Pick(at))
+        }
+        if state == 1 { push(mut v, s, 400 + at, "\u{d7}", WHITE, INK, 11.0, 8.0, 3.0, 2.0, .Fixed { pt: 30.0 }, .Remove(at)) }
+    }
+}
+
+fn sheet_lines(mut v: ui.View<Msg>, s: State, inner: f32) {
+    let state: u64 = stage(s)
+    if state == 0 {
+        empty_tray(mut v, s, inner)
+        return
+    }
+    if state >= 3 {
+        line(mut v, 100, PAPER_TEXT, { mut v => say(mut v, "title", if state == 3 { "** RECEIPT **" } else { "${s.done.len()} SAVED, ${s.failed.len()} FAILED" }, INK, 13.0) })
+    }
+    if state == 1 {
+        let first: u64 = std.num.min(s.from, s.files.len().saturating_sub(5))
+        for i in first..std.num.min(first + 5, s.files.len()) {
+            line(mut v, i, PAPER_LINE, { mut v => file_line(mut v, s, file_name(s.files.get(i) ?? ""), inner - 190.0, i) })
+        }
+        line(mut v, 102, PAPER_SUM, { mut v =>
+            v.col("n", ui.Box { w: .Fill }) { mut v => say(mut v, "count", if s.files.len() == 1 { "1 FILE" } else if s.files.len() > 5 { "${first + 1}-${first + 5} OF ${s.files.len()}" } else { "${s.files.len()} FILES" }, INK, 13.0) }
+            if s.files.len() > 5 {
+                push(mut v, s, 61, "UP", WHITE, INK, 11.5, 10.0, 5.0, 3.0, .Hug, .Roll(0))
+                push(mut v, s, 62, "DOWN", WHITE, INK, 11.5, 10.0, 5.0, 3.0, .Hug, .Roll(1))
+            }
+            push(mut v, s, 50, "CLEAR", WHITE, INK, 11.5, 12.0, 5.0, 3.0, .Hug, .Clear)
+        })
+    } else if state == 2 {
+        // The top line is the file being worked on; it goes in when it is done.
+        let first: u64 = s.gone.to_u64()
+        for i in first..first + listed(s) {
+            line(mut v, i, PAPER_LINE, { mut v => file_line(mut v, s, file_name(s.files.get(i) ?? ""), inner - 100.0, i) })
+        }
+        line(mut v, 103, PAPER_TEXT, { mut v => say(mut v, "n", "FEEDING ${std.num.min(first + 1, s.files.len())} OF ${s.files.len()}", INK, 12.5) })
+    } else {
+        if state == 3 {
+            for i in 0..std.num.min(s.done.len(), 5) {
+                line(mut v, i, PAPER_LINE, { mut v => file_line(mut v, s, file_name(s.done.get(i) ?? ""), inner - 80.0, i) })
+            }
+            if s.done.len() > 5 { line(mut v, 101, PAPER_TEXT, { mut v => say(mut v, "more", "and ${s.done.len() - 5} more", MUTE, 11.5) }) }
+        } else {
+            for i in 0..std.num.min(s.failed.len(), 2) {
+                line(mut v, i + 20, PAPER_LINE, { mut v => say(mut v, "why", fit(s.failed.get(i) ?? "", inner), BAD, 12.0) })
+            }
+            for i in 0..std.num.min(s.done.len(), 3) {
+                line(mut v, i, PAPER_LINE, { mut v => file_line(mut v, s, file_name(s.done.get(i) ?? ""), inner - 80.0, i) })
+            }
+        }
+        line(mut v, 104, PAPER_TEXT, { mut v => say(mut v, "n", "SAVED BESIDE THE ORIGINALS", MUTE, 11.5) })
+    }
+}
+
+fn paper(mut v: ui.View<Msg>, s: State, w: f32) {
+    let inner: f32 = w * 0.9 - 28.0
+    let full: f32 = sheet_height(s)
+    let out: f32 = std.f32.max(1.0, std.f32.min(s.feed, full))
+    let window = v.style(ui.Style { clip_children: true })
+    v.col("window", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: out + 16.0 }, align: .Center, justify: .End, style: window }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(rgb(WHITE)), radius: 4.0, pad: ui.Insets.xy(14.0, 12.0), shadow_blur: 14.0, shadow_dy: 6.0, shadow_alpha: 0.18 })
+        v.col("paper", ui.Box { w: .Fixed { pt: w * 0.9 }, h: .Fixed { pt: full }, style: st }) { mut v => sheet_lines(mut v, s, inner) }
+        // The bottom is torn off along the perforation.
+        v.canvas("tear", ui.Size { w: w * 0.9, h: 8.0 }, { mut c, _t => torn(mut c, w * 0.9) })
+        v.spacer("under", .Hug, .Fixed { pt: 8.0 })
+    }
+}
+
+/// The black slot, with the paper coming out from the middle of it.
+fn printer(mut v: ui.View<Msg>, s: State, w: f32) {
+    say(mut v, "label", if stage(s) >= 3 { "OUTPUT TRAY" } else { "01 INSERT" }, MUTE, 12.0)
+    v.stack("printer", ui.Box { w: .Fixed { pt: w } }) { mut v =>
+        v.col("back", ui.Box { w: .Fixed { pt: w } }) { mut v =>
+            let slot = v.style(ui.Style { bg: .Some(rgb(INK)), radius: 11.0, shadow_blur: 6.0, shadow_dy: 2.0, shadow_alpha: 0.35 })
+            v.row("slot", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 22.0 }, style: slot }) { mut v => v.spacer("s", .Fill, .Fill) }
+        }
+        v.col("front", ui.Box { w: .Fixed { pt: w } }) { mut v =>
+            v.spacer("to-middle", .Hug, .Fixed { pt: 11.0 })
+            paper(mut v, s, w)
+        }
+        // The shadow of the slot's lip across the top of the paper.
+        v.col("lip", ui.Box { w: .Fixed { pt: w }, align: .Center }) { mut v =>
+            v.spacer("to-middle", .Hug, .Fixed { pt: 11.0 })
+            let shade = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(INK, 0.22)) })
+            v.row("shade", ui.Box { w: .Fixed { pt: w * 0.9 }, h: .Fixed { pt: 4.0 }, style: shade }) { mut v => v.spacer("s", .Fill, .Fill) }
+        }
+    }
+}
+
+/// A line of the sheet with its words in the middle.
+fn middle(mut v: ui.View<Msg>, i: u64, h: f32, draw_line: |mut ui.View<Msg>| -> ()) {
+    v.row_ix(i, ui.Box { h: .Fixed { pt: h }, w: .Fill, gap: 9.0, align: .Center, justify: .Center }) { mut v => draw_line(mut v) }
+}
+
+fn empty_tray(mut v: ui.View<Msg>, s: State, inner: f32) {
+    v.col("drop", ui.Box { w: .Fixed { pt: inner }, align: .Center }) { mut v =>
+        v.spacer("a", .Hug, .Fixed { pt: 8.0 })
+        middle(mut v, 1, PAPER_TEXT, { mut v => say(mut v, "1", "DROP FILES HERE", INK, 15.0) })
+        middle(mut v, 2, PAPER_TEXT, { mut v => say(mut v, "2", if s.busy == "pick" { "waiting for your choice..." } else { "or use a key below" }, MUTE, 12.5) })
+        middle(mut v, 3, 42.0, { mut v =>
+            push(mut v, s, 20, "FILES", WHITE, INK, 12.0, 13.0, 8.0, 4.0, .Hug, .Files)
+            push(mut v, s, 21, "FOLDER", WHITE, INK, 12.0, 13.0, 8.0, 4.0, .Hug, .Folder)
+            push(mut v, s, 22, "PASTE", WHITE, INK, 12.0, 13.0, 8.0, 4.0, .Hug, .Paste)
+        })
+        if !s.note.is_empty() { middle(mut v, 4, PAPER_TEXT, { mut v => say(mut v, "note", s.note, BAD, 12.0) }) }
+    }
+}
+
+// ---- the screen ----
+
+fn lcd(mut v: ui.View<Msg>, s: State, w: f32) {
+    let state: u64 = stage(s)
+    let age: u64 = s.frame - s.since
+    let frame: u64 = s.frame
+    let part: f32 = s.part
+    let tube = v.style(ui.Style { bg: .Some(rgb(TUBE)), radius: 18.0, shadow_blur: 14.0, shadow_dy: 3.0, shadow_alpha: 0.4 })
+    v.stack("lcd", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: LCD_H }, style: tube }) { mut v =>
+        v.canvas("art", ui.Size { w: w, h: LCD_H }, { mut c, _t => lcd_paint(mut c, w, LCD_H, state, frame, part) })
+        let pad = v.style(ui.Style { pad: ui.Insets.xy(22.0, 18.0) })
+        v.col("words", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: LCD_H }, gap: 8.0, style: pad }) { mut v =>
+            let light: u32 = if state == 4 { 0xFF8A7A } else { GLOW }
+            let head: str = match state {
+                0 => "OUTPUT FORMAT"
+                1 => if s.joined { "JOIN INTO ONE" } else { "OUTPUT FORMAT" }
+                2 => "CONVERTING   ${s.done.len() + s.failed.len()} / ${s.total}"
+                3 => "JOB COMPLETE"
+                _ => "ATTENTION"
+            }
+            say(mut v, "head", head, light, 12.5)
+            v.spacer("gap", .Hug, .Fixed { pt: 14.0 })
+            if state == 0 {
+                say(mut v, "a", typed("INSERT", age), light, 52.0)
+                say(mut v, "b", typed("FILE", age.saturating_sub(6)), light, 52.0)
+            } else if state == 1 {
+                say(mut v, "a", if s.pick.is_empty() { "MIXED" } else { std.text.ascii_upper_str(s.pick) }, light, 76.0 + s.key.pos * 2.0)
+                if s.files.len() > 1 && !s.joined {
+                    let whom: str = if s.focus == 0 { "for all ${s.files.len()} files" } else { "for ${fit(file_name(s.files.get(s.focus - 1) ?? ""), w - 80.0)}" }
+                    say(mut v, "b", whom, light, 15.0)
+                }
+            } else if state == 2 {
+                say(mut v, "a", "${(part * 100.0).to_u64()}%", light, 72.0)
+            } else if state == 3 {
+                say(mut v, "a", typed("DONE", age / 3), light, 66.0)
+                say(mut v, "b", "${s.done.len()} saved", light, 24.0)
+            } else {
+                say(mut v, "a", if frame / 12 % 6 == 0 { "F1LE  J4M" } else { "FILE JAM" }, light, 56.0)
+                say(mut v, "b", "The rest are saved.", light, 14.0)
+            }
+            v.spacer("push", .Hug, .Fill)
+            if state == 0 { say(mut v, "foot", "documents data images audio video archives", light, 11.5) }
+            if state == 1 { say(mut v, "foot", typed("press the orange button", age / 2), light, 13.0) }
+            if state == 2 { say(mut v, "foot", " ", light, 16.0) }
+        }
+    }
+}
+
+// ---- keys, dials and the button ----
+
+fn keys_row(mut v: ui.View<Msg>, s: State, w: f32) {
+    let groups: Vec<str> = groups_of(s.targets)
+    let shown: Vec<str> = offered(s)
+    v.col("select", ui.Box { w: .Fixed { pt: w }, gap: 12.0 }) { mut v =>
+        v.row("cats", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+            say(mut v, "label", "02 SELECT  ", MUTE, 12.0)
+            if !s.joined {
+                if s.files.len() > 1 && !s.common.is_empty() {
+                    let all: bool = s.focus == 0
+                    push(mut v, s, 60, "ALL ${s.files.len()}", if all { YELLOW } else { WHITE }, INK, 11.0, 11.0, 5.0, 3.0, .Hug, .All)
+                    say(mut v, "gap", " ", MUTE, 12.0)
+                }
+                for i in 0..groups.len() {
+                    let g: str = groups.get(i) ?? ""
+                    let on: bool = g == s.group
+                    push(mut v, s, 100 + i, g, if on { INK } else { SHELL }, if on { WHITE } else { INK }, 11.0, 11.0, 5.0, 3.0, .Hug, .Cat(i))
+                }
+            }
+        }
+        if shown.is_empty() { say(mut v, "mixed", "These files share no format. Press ZIP to pack them.", BAD, 12.5) }
+        let columns: u64 = std.num.max(((w + 10.0) / 92.0).to_u64(), 2)
+        for r in 0..(shown.len() + columns - 1) / columns {
+            v.row_ix(r, ui.Box { gap: 10.0 }) { mut v =>
+                for k in r * columns..std.num.min((r + 1) * columns, shown.len()) {
+                    let t: str = shown.get(k) ?? ""
+                    let on: bool = t == s.pick
+                    let down: bool = sunk(s, 200 + k)
+                    let drop: f32 = if down { 6.0 } else if on { 4.0 - std.f32.max(-2.0, std.f32.min(s.key.pos, 2.0)) } else { 0.0 }
+                    v.col_ix(k, ui.Box { w: .Fixed { pt: 82.0 }, h: .Fixed { pt: 52.0 } }) { mut v =>
+                        v.spacer("sink", .Hug, .Fixed { pt: std.f32.max(0.0, drop) })
+                        let face: u32 = if on { YELLOW } else { WHITE }
+                        let key = cap(mut v, if down { dim(face, 90) } else { face }, INK, 13.0, 2.0, 13.0, std.f32.max(0.0, 6.0 - drop))
+                        v.button_box("key", std.text.ascii_upper_str(t), .Fixed { pt: 82.0 }, .Hug, key, .Key(k))
+                        holdable(mut v, 200 + k, .Key(k))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn dial(mut v: ui.View<Msg>, s: State, id: u64, label: str, value: str, on: bool, msg: Msg) {
+    push(mut v, s, id, "$label  $value", if on { INK } else { WHITE }, if on { WHITE } else { INK }, 11.5, 10.0, 7.0, 4.0, .Hug, msg)
+}
+
+fn dial_row(mut v: ui.View<Msg>, s: State) {
+    let (lossy, picture) = dials(s)
+    v.row("dials", ui.Box { gap: 9.0, align: .Center }) { mut v =>
+        if lossy { dial(mut v, s, 30, "QUALITY", if s.quality == 0 { "HIGH" } else if s.quality == 1 { "MID" } else { "SMALL" }, s.quality != 0, .Quality) }
+        if picture { dial(mut v, s, 31, "SIZE", "${s.size}%", s.size != 100, .Size) }
+        if picture { dial(mut v, s, 32, "TURN", "${s.turn * 90}\u{b0}", s.turn != 0, .Turn) }
+        if !join_kind(s.files).is_empty() { dial(mut v, s, 33, "JOIN", if s.joined { "ON" } else { "OFF" }, s.joined, .Join) }
+        if s.files.len() > 1 { dial(mut v, s, 34, "ZIP", "ALL", false, .Zip) }
+    }
+}
+
+fn big(mut v: ui.View<Msg>, s: State, word: str, face: u32, side: u32, ink: u32, msg: Msg) {
+    let held: bool = sunk(s, 1)
+    let down: f32 = if held { 10.0 } else { std.f32.max(-3.0, std.f32.min(s.press.pos, 10.0)) }
+    let top: u32 = if held { dim(face, 88) } else { face }
+    v.col("run", ui.Box { w: .Fixed { pt: 168.0 }, gap: 6.0, align: .Center }) { mut v =>
+        say(mut v, "label", "03 RUN", MUTE, 12.0)
+        v.stack("button", ui.Box { w: .Fixed { pt: 168.0 }, h: .Fixed { pt: 176.0 } }) { mut v =>
+            v.canvas("cap", ui.Size { w: 168.0, h: 176.0 }, { mut c, _t => big_button(mut c, top, side, down) })
+            v.col("word", ui.Box { w: .Fixed { pt: 168.0 }, h: .Fixed { pt: 160.0 + down * 2.0 }, align: .Center, justify: .Center }) { mut v =>
+                say(mut v, "w", word.clone(), ink, 24.0)
+            }
+        }
+        // The whole cap, words included, is the button.
+        v.on_click(msg)
+        holdable(mut v, 1, msg)
+    }
+}
+
+fn controls(mut v: ui.View<Msg>, s: State, inner: f32, wide_enough: bool) {
+    let w: f32 = if wide_enough { inner - 192.0 } else { inner }
+    let state: u64 = stage(s)
+    v.col("controls", ui.Box { w: .Fixed { pt: w }, gap: 14.0 }) { mut v =>
+        if state == 1 {
+            keys_row(mut v, s, w)
+            dial_row(mut v, s)
+        } else if state == 0 || state == 2 {
+            say(mut v, "label", if state == 2 { "02 LOCKED" } else { "02 SELECT" }, MUTE, 12.0)
+            let dead = v.style(ui.Style { bg: .Some(rgb(DEAD)), radius: 11.0, shadow_blur: 1.0, shadow_dy: 3.0, shadow_alpha: 0.12 })
+            v.row("dead", ui.Box { gap: 10.0 }) { mut v =>
+                for i in 0..std.num.min(((w + 10.0) / 92.0).to_u64(), 7) {
+                    v.row_ix(i, ui.Box { w: .Fixed { pt: 82.0 }, h: .Fixed { pt: 50.0 }, style: dead }) { mut v => v.spacer("s", .Fill, .Fill) }
+                }
+            }
+        } else {
+            say(mut v, "label", "NEXT", MUTE, 12.0)
+            v.row("next", ui.Box { gap: 12.0 }) { mut v =>
+                push(mut v, s, 40, "NEW JOB", WHITE, INK, 12.0, 14.0, 11.0, 5.0, .Hug, .Fresh)
+                push(mut v, s, 41, "OTHER FORMAT", WHITE, INK, 12.0, 14.0, 11.0, 5.0, .Hug, .Again)
+                if state == 4 { push(mut v, s, 42, "RETRY FAILED", WHITE, INK, 12.0, 14.0, 11.0, 5.0, .Hug, .Retry) }
+            }
+        }
+    }
+}
+
+fn run_button(mut v: ui.View<Msg>, s: State) {
+    match stage(s) {
+        0 => big(mut v, s, "GO", 0xD8D5CD, 0xB4B1A8, INK, .Files)
+        1 => big(mut v, s, "GO", ORANGE, 0xB93F10, INK, .Go)
+        2 => big(mut v, s, "STOP", 0xFF6B6B, 0xB93A3A, INK, .Stop)
+        3 => big(mut v, s, "OPEN", ORANGE, 0xB93F10, INK, .Open)
+        _ => big(mut v, s, "OK", ORANGE, 0xB93F10, INK, .Fresh)
+    }
+}
+
+fn converter(mut v: ui.View<Msg>, s: State, inner: f32, wide_enough: bool) {
+    let left: f32 = if wide_enough { (inner - 24.0) * 0.43 } else { inner }
+    let right: f32 = if wide_enough { inner - 24.0 - left } else { inner }
+    let top = ui.Box { gap: 24.0 }
+    if wide_enough {
+        v.row("top", top) { mut v =>
+            v.col("in", ui.Box { w: .Fixed { pt: left }, h: .Fixed { pt: LCD_H + 16.0 }, gap: 8.0 }) { mut v =>
+                printer(mut v, s, left)
+            }
+            lcd(mut v, s, right)
+        }
+        v.row("bottom", ui.Box { gap: 24.0, align: .Start }) { mut v =>
+            controls(mut v, s, inner, true)
+            run_button(mut v, s)
+        }
+    } else {
+        v.col("in", ui.Box { w: .Fixed { pt: inner }, gap: 8.0 }) { mut v =>
+            printer(mut v, s, inner)
+        }
+        lcd(mut v, s, inner)
+        controls(mut v, s, inner, false)
+        v.row("run-row", ui.Box { justify: .Center }) { mut v => run_button(mut v, s) }
+    }
+}
+
+// ---- log, specs, keys ----
+
+fn sheet_style(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(WHITE)), radius: 16.0, pad: ui.Insets.xy(22.0, 18.0), border: .Some(rgb(EDGE)), border_w: 2.0 })
+}
+
+fn log_sheet(mut v: ui.View<Msg>, s: State, w: f32) {
+    let st = sheet_style(mut v)
+    let age: u64 = s.frame - s.since
+    v.col("log", ui.Box { w: .Fixed { pt: w }, gap: 8.0, style: st }) { mut v =>
+        v.row("head", ui.Box { align: .Center, justify: .SpaceBetween }) { mut v =>
+            say(mut v, "t", "L O G   R O L L", INK, 17.0)
+            if !s.history.is_empty() { push(mut v, s, 51, "CLEAR LOG", WHITE, INK, 11.5, 12.0, 7.0, 4.0, .Hug, .Forget) }
+        }
+        if s.history.is_empty() { say(mut v, "none", "Nothing converted yet.", MUTE, 13.0) }
+        for i in 0..std.num.min(s.history.len(), age / 2 + 1) {
+            let found: Option<Past> = s.history.get_cloned(i)
+            let .Some(p) = found else { continue }
+            v.row_ix(i, ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                let back: u64 = s.today.saturating_sub(p.day)
+                v.col("when", ui.Box { w: .Fixed { pt: 118.0 } }) { mut v => say(mut v, "d", "${if back == 0 { "today" } else if back == 1 { "yesterday" } else { "$back days" }} ${p.time}", MUTE, 12.0) }
+                v.col("name", ui.Box { w: .Fill }) { mut v => say(mut v, "n", fit(file_name(p.path), w - 370.0), INK, 13.0) }
+                if w >= 560.0 { say(mut v, "s", p.size.clone(), MUTE, 11.5) }
+                let tag = cap(mut v, YELLOW, INK, 11.0, 8.0, 3.0, 0.0)
+                v.button_styled("kind", std.text.ascii_upper_str(ext_of(p.path)), tag, .Nothing)
+                push(mut v, s, 500 + i, "SHOW", WHITE, INK, 11.0, 10.0, 5.0, 3.0, .Hug, .RevealPast(i))
+            }
+        }
+    }
+}
+
+fn spec_sheet(mut v: ui.View<Msg>, w: f32) {
+    let rows: [(str, str, str); 7] = [
+        ("DOCUMENT", "MD HTML TXT PDF EPUB DOCX ODT RTF", "PPTX is read only. Several can be joined into one."),
+        ("DATA", "JSON JSONL YAML TOML CSV TSV XML MSGPACK CBOR XLSX ODS", "also prints to any document"),
+        ("IMAGE", "PNG JPG WEBP GIF BMP TGA TIFF QOI PPM ICO AVIF", "resize, turn, join into one PDF; SVG is read only"),
+        ("AUDIO", "MP3 WAV FLAC OGG OPUS M4A AAC", "needs ffmpeg"),
+        ("VIDEO", "MP4 MKV WEBM MOV AVI", "also to audio or GIF; needs ffmpeg"),
+        ("SUBTITLE", "SRT VTT ASS", "needs ffmpeg"),
+        ("ARCHIVE", "ZIP TAR GZ ZST BR LZ4", "7Z, RAR and XZ are read only"),
+    ]
+    let st = sheet_style(mut v)
+    v.col("specs", ui.Box { w: .Fixed { pt: w }, gap: 12.0, style: st }) { mut v =>
+        say(mut v, "t", "S P E C   P L A T E", INK, 17.0)
+        for i in 0..rows.len() {
+            v.col_ix(i, ui.Box { gap: 2.0 }) { mut v =>
+                let (group, list, extra) = rows[i]
+                say(mut v, "g", group.clone(), 0xB93F10, 12.5)
+                if w >= 620.0 {
+                    say(mut v, "l", list.clone(), INK, 13.5)
+                } else {
+                    let names: Vec<str> = list.split(" ")
+                    let line: str = ""
+                    let other: str = ""
+                    for k in 0..names.len() {
+                        if k < 6 { line.push("${names.get_cloned(k) ?? ""} ") } else { other.push("${names.get_cloned(k) ?? ""} ") }
+                    }
+                    say(mut v, "l", line, INK, 13.0)
+                    if !other.is_empty() { say(mut v, "l2", other, INK, 13.0) }
+                }
+                say(mut v, "e", extra.clone(), MUTE, 11.0)
+            }
+        }
+    }
+}
+
+fn key_sheet(mut v: ui.View<Msg>, w: f32) {
+    let keys: [(str, str); 15] = [
+        ("CTRL+ALT+C", "Wake the machine"), ("CTRL+O", "Insert files"), ("CTRL+SHIFT+O", "Insert a folder"),
+        ("CTRL+V", "Paste copied files"), ("1 TO 9", "Press a format key"), ("UP DOWN", "Choose a file"), ("CTRL+A", "Set all files"), ("LEFT RIGHT", "Change the category"),
+        ("ENTER", "GO"), ("CTRL+J", "Join into one"), ("CTRL+B", "Zip all"),
+        ("CTRL+E", "Show the result"), ("CTRL+M", "Sound on or off"), ("ESC", "Stop or clear"), ("CTRL+Q", "Switch off"),
+    ]
+    let st = sheet_style(mut v)
+    v.col("keys", ui.Box { w: .Fixed { pt: w }, gap: 9.0, style: st }) { mut v =>
+        say(mut v, "t", "C O N T R O L   K E Y S", INK, 17.0)
+        let per: u64 = if w >= 700.0 { 2 } else { 1 }
+        for r in 0..(keys.len() + per - 1) / per {
+            v.row_ix(r, ui.Box { gap: 24.0 }) { mut v =>
+                for i in r * per..std.num.min((r + 1) * per, keys.len()) {
+                    v.row_ix(i, ui.Box { w: .Fixed { pt: (w - 70.0) / per.to_f32() }, gap: 14.0, align: .Center }) { mut v =>
+                        let (combo, what) = keys[i]
+                        let key = cap(mut v, WHITE, INK, 11.0, 4.0, 6.0, 4.0)
+                        v.button_box("cap", combo.clone(), .Fixed { pt: 128.0 }, .Hug, key, .Nothing)
+                        say(mut v, "what", what.clone(), INK, 13.0)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---- the whole window ----
+
+fn wide_fits(device: f32) -> bool { device >= 800.0 }
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let ctrl = ui.Mods { cmd: true }
+    let both = ui.Mods { cmd: true, shift: true }
+    let none = ui.Mods {}
+    v.key(.Char { ch: 111u32 }, ctrl, .Files)
+    v.key(.Char { ch: 111u32 }, both, .Folder)
+    v.key(.Char { ch: 79u32 }, both, .Folder)
+    v.key(.Char { ch: 118u32 }, ctrl, .Paste)
+    v.key(.Char { ch: 98u32 }, ctrl, .Zip)
+    v.key(.Char { ch: 106u32 }, ctrl, .Join)
+    v.key(.Char { ch: 101u32 }, ctrl, .Open)
+    v.key(.Char { ch: 109u32 }, ctrl, .Mute)
+    v.key(.Char { ch: 113u32 }, ctrl, .Quit)
+    v.key(.Enter, none, .Go)
+    v.key(.Escape, none, .Stop)
+    v.key(.Left, none, .Step(0))
+    v.key(.Up, none, .Move(0))
+    v.key(.Down, none, .Move(1))
+    v.key(.Char { ch: 97u32 }, ctrl, .All)
+    v.key(.Right, none, .Step(1))
+    v.key(.F { n: 1u8 }, none, .Screen(3))
+    // The window procedure presses F8 for a drop, and F9 once the window is up.
+    v.key(.F { n: 8u8 }, none, .Dropped)
+    v.key(.F { n: 9u8 }, none, .Woke)
+    for i in 0..std.num.min(offered(s).len(), 9) { v.key(.Char { ch: 49u32 + i.to_u32() }, none, .Key(i)) }
+
+    // No card on a background: the machine's surface is the whole window.
+    let width: f32 = v.width()
+    let device: f32 = std.f32.max(360.0, std.f32.min(width, 1056.0))
+    let wide_enough: bool = wide_fits(device)
+    let side: f32 = 20.0
+    let inner: f32 = device - side * 2.0
+    let spare: f32 = std.f32.max(0.0, (width - device) * 0.5)
+    // A jam or the big button shakes what is on the surface.
+    let jolt: f32 = std.f32.max(-12.0, std.f32.min(s.shake.pos, 12.0))
+    let fixed: bool = wide_enough && !(s.screen == 1 && s.history.len() > 13)
+
+    let bench = v.style(ui.Style { bg: .Some(rgb(SHELL)), pad: ui.Insets.zero() })
+    v.scroll("bench", ui.Box { w: .Fill, h: .Fill, style: bench }) { mut v =>
+        v.row("across", ui.Box {}) { mut v =>
+            v.spacer("left", .Fixed { pt: spare }, .Fixed { pt: 1.0 })
+            let body = v.style(ui.Style { pad: ui.Insets { left: side + jolt, top: 14.0, right: side - jolt, bottom: 14.0 } })
+            v.col("device", ui.Box { w: .Fixed { pt: device }, h: if fixed { .Fixed { pt: v.height() } } else { .Hug }, gap: 18.0, style: body }) { mut v =>
+                plate(mut v, s, device >= 960.0)
+                if s.screen == 1 { log_sheet(mut v, s, inner) }
+                else if s.screen == 2 { spec_sheet(mut v, inner) }
+                else if s.screen == 3 { key_sheet(mut v, inner) }
+                else { converter(mut v, s, inner, wide_enough) }
+            }
+        }
+    }
+}
+
+// ---- actions ----
+
+fn launch_worker(mut s: State, mut cmds: ui.Cmds<Msg>, kind: str, args: Vec<str>) needs { Desk } {
+    if Desk.start_self(s.own, args) {
+        s.busy = kind.clone()
+        cmds.after(std.time.millis(120), .Poll)
+    } else {
+        s.note = "Could not start the background worker."
+    }
+}
+
+fn convert_all(mut s: State, mut cmds: ui.Cmds<Msg>, target: str, files: Vec<str>, wants: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, Desk } {
+    s.job = temp_file("job")
+    settle(mut s)
+    s.total = if target == BUNDLE || target.starts_with("join:") { 1 } else { files.len() }
+    let text: str = "$target\n${s.quality} ${s.size} ${s.turn}\n"
+    for i in 0..files.len() {
+        let want: str = wants.get_cloned(i) ?? ""
+        text.push("${files.get_cloned(i) ?? ""}${if want.is_empty() { "" } else { "\t" }}$want\n")
+    }
+    write_text(s.job, text)
+    launch_worker(mut s, mut cmds, "job", ["--job", s.job.clone()])
+    if s.busy == "job" {
+        s.landed = false
+        s.part = 0.0
+        s.gone = 0.0
+        enter(mut s)
+        s.press = Spring { pos: 13.0, vel: 0.0 }
+        s.shake = Spring { pos: 9.0, vel: 0.0 }
+        play(s, 1)
+    }
+}
+
+fn choose(mut s: State, mut cmds: ui.Cmds<Msg>, how: str) needs { std.sys.Env, std.sys.Clock, std.sys.Fs, Desk } {
+    s.job = temp_file("job")
+    s.note = ""
+    s.screen = 0
+    play(s, 0)
+    launch_worker(mut s, mut cmds, "pick", ["--pick", how.clone(), s.job.clone()])
+}
+
+fn forget_job(job: str) needs { std.sys.Fs } {
+    for path in [job.clone(), "$job.report", "$job.cancel"] { std.sys.Fs.remove(path) catch { _ => {} } }
+}
+
+fn poll(mut s: State, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, Desk } {
+    if s.busy.is_empty() || s.landed { return }
+    let finished: bool = false
+    let done_in: Vec<str> = []
+    let done: Vec<str> = []
+    let failed_in: Vec<str> = []
+    let failed: Vec<str> = []
+    let chosen: Vec<str> = []
+    for line in lines_of("${s.job}.report") {
+        let parts: Vec<str> = line.split("\t")
+        let tag: str = parts.get_cloned(0) ?? ""
+        if tag == "ok" {
+            done.push(parts.get_cloned(1) ?? "")
+            done_in.push(parts.get_cloned(2) ?? "")
+        }
+        if tag == "file" { chosen.push(parts.get_cloned(1) ?? "") }
+        if tag == "err" {
+            let input: str = parts.get_cloned(1) ?? ""
+            let name: str = file_name(input)
+            let why: str = parts.get_cloned(2) ?? ""
+            failed.push(if name.is_empty() { why } else { "$name: $why" })
+            failed_in.push(move input)
+        }
+        if tag == "end" { finished = true }
+    }
+    if s.busy == "job" {
+        s.done_in = done_in
+        s.done = done
+        s.failed_in = failed_in
+        s.failed = failed
+        // The job is in; the Tick shows it once the machine has had its moment.
+        if finished { s.landed = true } else { cmds.after(std.time.millis(120), .Poll) }
+        return
+    }
+    if !finished {
+        cmds.after(std.time.millis(120), .Poll)
+        return
+    }
+    s.busy = ""
+    forget_job(s.job)
+    if !chosen.is_empty() { load(mut s, chosen) }
+}
+
+/// Ends a job: the log, the noise and the celebration.
+fn arrive(mut s: State) needs { std.sys.Fs, std.sys.Env, Desk } {
+    s.busy = ""
+    s.landed = false
+    forget_job(s.job)
+    enter(mut s)
+    let made: Vec<str> = s.done.clone()
+    remember(mut s, made)
+    // The receipt prints out.
+    s.feed = 0.0
+    if !s.failed.is_empty() {
+        s.shake = Spring { pos: 18.0, vel: 0.0 }
+        play(s, 3)
+    } else if !s.done.is_empty() {
+        play(s, 2)
+    }
+}
+
+/// One frame of everything that moves.
+fn step(mut s: State) needs { std.sys.Fs, std.sys.Env, Desk } {
+    s.frame += 1
+    // A till printer moves at a steady rate, out a little faster than in.
+    s.feed += std.f32.max(-7.0, std.f32.min(paper_goal(s) - s.feed, 9.0))
+    s.shake = sprung(s.shake)
+    s.press = sprung(s.press)
+    s.key = sprung(s.key)
+    if s.busy != "job" { return }
+    let age: u64 = s.frame - s.since
+    let real: f32 = (s.done.len() + s.failed.len()).to_f32() / std.num.max(s.total, 1).to_f32()
+    // Creeps while a file is being worked on, and never runs ahead of the job.
+    let goal: f32 = if s.landed { 1.0 } else { real + std.f32.min(age.to_f32() / 240.0, 0.9) / std.num.max(s.total, 1).to_f32() }
+    s.part += (std.f32.min(goal, 1.0) - s.part) * 0.14
+    if age % 9 == 0 { play(s, 0) }
+    // Finished files go back into the slot one after another. A joined or zipped
+    // job reports only once, so its sheets all go in when it lands.
+    let n: f32 = s.files.len().to_f32()
+    let due: f32 = if s.total == s.files.len() { (s.done.len() + s.failed.len()).to_f32() } else if s.landed { n } else { 0.0 }
+    if age > 8 && s.gone < due {
+        let before: u64 = s.gone.to_u64()
+        s.gone = std.f32.min(due, s.gone + std.f32.max(0.08, (due - s.gone) / 20.0))
+        if s.gone.to_u64() != before { play(s, 4) }
+    }
+    if s.landed && age > 30 && s.part > 0.97 && s.gone >= due { arrive(mut s) }
+}
+
+fn pick_key(mut s: State, i: u64) needs { Desk } {
+    let shown: Vec<str> = offered(s)
+    if i < shown.len() {
+        s.pick = shown.get_cloned(i) ?? ""
+        if !s.joined {
+            if s.focus == 0 {
+                let all: Vec<str> = []
+                for _ in 0..s.files.len() { all.push(s.pick.clone()) }
+                s.picks = all
+            } else {
+                s.picks = with_at(s.picks, s.focus - 1, s.pick.clone())
+            }
+        }
+        s.key = Spring { pos: 7.0, vel: 0.0 }
+        play(s, 0)
+    }
+}
+
+fn show_group(mut s: State, i: u64) needs { Desk } {
+    let groups: Vec<str> = groups_of(s.targets)
+    s.group = groups.get_cloned(i) ?? ""
+    pick_key(mut s, 0)
+}
+
+fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, Desk } {
+    let idle: bool = s.busy.is_empty()
+    let state: u64 = stage(s)
+    // Anything but the clock means the mouse has let go.
+    if !(msg is .Hold(_)) && !(msg is .Tick) && !(msg is .Poll) && !(msg is .Woke) { s.held = 0 }
+    match msg {
+        .Files => if idle { choose(mut s, mut cmds, "files") }
+        .Folder => if idle { choose(mut s, mut cmds, "folder") }
+        .Paste => if idle {
+            let files: Vec<str> = Desk.clipboard_files()
+            if files.is_empty() {
+                s.note = "No files are copied."
+                play(s, 3)
+            } else {
+                load(mut s, files)
+            }
+        }
+        .Dropped => {
+            let files: Vec<str> = Desk.take_drop()
+            if !files.is_empty() && s.busy != "job" {
+                s.busy = ""
+                load(mut s, files)
+            }
+        }
+        .Woke => {}
+        .Remove(i) => if idle {
+            let kept: Vec<str> = []
+            for k in 0..s.files.len() { if k != i { kept.push(s.files.get_cloned(k) ?? "") } }
+            let wanted: Vec<str> = []
+            for k in 0..s.picks.len() { if k != i { wanted.push(s.picks.get_cloned(k) ?? "") } }
+            let out: f32 = s.feed
+            let was: u64 = s.focus
+            load(mut s, kept)
+            // The other files keep the formats chosen for them.
+            s.picks = wanted
+            focus_on(mut s, if was == 0 { 0 } else { std.num.min(if was > i + 1 { was - 1 } else { was }, s.files.len()) })
+            // Removing a line only shortens the sheet; it is not printed again.
+            s.feed = out
+        }
+        .Clear => if idle { load(mut s, []) }
+        .Fresh => if idle { load(mut s, []) }
+        .Key(i) => if idle && state == 1 {
+            s.tapped = 200 + i
+            s.tapped_at = s.frame
+            pick_key(mut s, i)
+        }
+        .Cat(i) => if idle { show_group(mut s, i) }
+        .Step(dir) => if state == 1 && !s.joined {
+            let groups: Vec<str> = groups_of(s.targets)
+            let n: u64 = groups.len()
+            if n > 0 {
+                let here: u64 = 0
+                for i in 0..n { if (groups.get(i) ?? "") == s.group { here = i } }
+                show_group(mut s, (here + if dir == 1 { 1 } else { n - 1 }) % n)
+            }
+        }
+        .Quality => {
+            s.quality = (s.quality + 1) % 3
+            play(s, 0)
+        }
+        .Size => {
+            s.size = if s.size == 100 { 50 } else if s.size == 50 { 25 } else { 100 }
+            play(s, 0)
+        }
+        .Turn => {
+            s.turn = (s.turn + 1) % 4
+            play(s, 0)
+        }
+        .Join => if state == 1 && !join_kind(s.files).is_empty() {
+            s.joined = !s.joined
+            if s.joined {
+                s.focus = 0
+                pick_key(mut s, 0)
+            } else {
+                focus_on(mut s, if same_kind(s.files) { 0 } else { 1 })
+                play(s, 0)
+            }
+        }
+        .Go => if idle && s.screen == 0 && state == 1 {
+            s.tapped = 1
+            s.tapped_at = s.frame
+            let files: Vec<str> = s.files.clone()
+            let wants: Vec<str> = if s.joined { [] } else { s.picks.clone() }
+            let target: str = if s.joined { "join:${s.pick}" } else { "each" }
+            convert_all(mut s, mut cmds, target, files, wants)
+        }
+        .Zip => if idle && state == 1 && s.files.len() > 1 {
+            let files: Vec<str> = s.files.clone()
+            convert_all(mut s, mut cmds, BUNDLE.clone(), files, [])
+        }
+        .Stop => {
+            if s.screen != 0 {
+                s.screen = 0
+                play(s, 0)
+            } else if s.busy == "job" {
+                write_text("${s.job}.cancel", "stop\n")
+                play(s, 3)
+            } else if s.busy == "pick" {
+                s.busy = ""
+                play(s, 0)
+            } else {
+                load(mut s, [])
+            }
+        }
+        .Open => if !s.done.is_empty() {
+            play(s, 0)
+            Desk.reveal(s.done.get_cloned(0) ?? "")
+        }
+        .Again => if idle {
+            settle(mut s)
+            enter(mut s)
+            s.feed = 0.0
+            play(s, 4)
+        }
+        .Retry => if idle {
+            let files: Vec<str> = []
+            let wants: Vec<str> = []
+            for f in s.failed_in {
+                for i in 0..s.files.len() {
+                    if !f.is_empty() && (s.files.get_cloned(i) ?? "") == f {
+                        files.push(f.clone())
+                        wants.push(s.picks.get_cloned(i) ?? "")
+                    }
+                }
+            }
+            // A joined or zipped job reports no single file to try again.
+            if !files.is_empty() { convert_all(mut s, mut cmds, "each", files, wants) }
+        }
+        .RevealRow(i) => {
+            play(s, 0)
+            Desk.reveal(s.done.get_cloned(i) ?? "")
+        }
+        .RevealPast(i) => {
+            let found: Option<Past> = s.history.get_cloned(i)
+            if found is .Some(p) {
+                play(s, 0)
+                Desk.reveal(p.path)
+            }
+        }
+        .Forget => {
+            write_text(history_path(), "")
+            s.history = []
+            play(s, 4)
+        }
+        .Screen(i) => {
+            s.screen = i
+            enter(mut s)
+            play(s, 0)
+        }
+        .Mute => {
+            s.quiet = !s.quiet
+            play(s, 0)
+        }
+        .Hold(id) => {
+            s.held = id
+            s.tapped = id
+            s.tapped_at = s.frame
+        }
+        .Letgo(_) => s.held = 0
+        .Pick(i) => if idle && state == 1 && !s.joined {
+            focus_on(mut s, i + 1)
+            play(s, 0)
+        }
+        .All => if idle && state == 1 && !s.joined && !s.common.is_empty() {
+            focus_on(mut s, 0)
+            play(s, 0)
+        }
+        .Move(dir) => if idle && state == 1 && !s.joined && s.files.len() > 1 {
+            let n: u64 = s.files.len()
+            let here: u64 = if s.focus == 0 { if dir == 1 { n - 1 } else { 0 } } else { s.focus - 1 }
+            focus_on(mut s, (here + if dir == 1 { 1 } else { n - 1 }) % n + 1)
+            play(s, 0)
+        }
+        .Roll(dir) => {
+            let last: u64 = s.files.len().saturating_sub(5)
+            s.from = if dir == 1 { std.num.min(s.from + 5, last) } else { s.from.saturating_sub(5) }
+            play(s, 0)
+        }
+        .Quit => cmds.quit()
+        .Poll => poll(mut s, mut cmds)
+        .Tick => {
+            s.ticking = false
+            step(mut s)
+        }
+        .Nothing => {}
+    }
+    // The machine only runs its clock while something on show can move.
+    let moving: bool = s.screen == 0 || s.frame - s.tapped_at < 6 || std.f32.abs(paper_goal(s) - s.feed) > 0.5 || s.frame - s.since < 90 || s.busy == "job" || std.f32.abs(s.shake.pos) > 0.0
+    if !s.ticking && moving {
+        s.ticking = true
+        cmds.after(std.time.millis(33), .Tick)
+    }
+}
+
+pub fn window(own: str, files: Vec<str>) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, Desk } {
+    let state: State = State { own: own.clone() }
+    state.noises = sounds()
+    state.quiet = true
+    let (day, _time) = Desk.local_now()
+    state.today = day
+    read_history(mut state)
+    load(mut state, files)
+    state.quiet = false
+    // Without a wake-up call the sheet would stay unprinted until the first click.
+    if !Desk.wakes() {
+        state.feed = paper_goal(state)
+        // Late enough that the screen has already typed itself out.
+        state.frame = 600
+    }
+    Desk.prepare_window()
+    ui.app.run("Converter", WIDE.to_f32(), HIGH.to_f32(), state, draw, { mut s, move msg, mut cmds => on(mut s, move msg, mut cmds) })
+}

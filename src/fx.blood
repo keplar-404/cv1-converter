@@ -1,0 +1,123 @@
+namespace conv
+
+// The moving parts: springs, the wireframe solid and the green screen.
+
+/// A value that swings back to zero like a real part on a spring.
+@derive(Copy) struct Spring {
+    pos: f32 = 0.0
+    vel: f32 = 0.0
+}
+
+fn sprung(s: Spring) -> Spring {
+    let vel: f32 = s.vel * 0.76 - s.pos * 0.17
+    let pos: f32 = s.pos + vel
+    if std.f32.abs(pos) < 0.05 && std.f32.abs(vel) < 0.05 { Spring {} } else { Spring { pos, vel } }
+}
+
+/// A pseudo random number in 0..1 from a counter.
+fn noise(seed: u64) -> f32 {
+    let n: u64 = (seed * 1103515245 + 12345) % 2147483648
+    (n / 65536 % 1000).to_f32() / 1000.0
+}
+
+fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x, y) }
+
+fn ink(mut c: ui.canvas.Ctx, x0: f32, y0: f32, x1: f32, y1: f32, color: ui.Color, width: f32) {
+    let style: ui.canvas.StrokeStyle = ui.canvas.StrokeStyle { ink: color, width: width, caps: ui.CAP_ROUND }
+    c.line(pt(x0, y0), pt(x1, y1), style)
+}
+
+fn solid(hex: u32, alpha: f32) -> ui.Color { ui.Color.from_rgb(hex, alpha) }
+
+/// A point of a solid turned by `yaw` and `pitch`, seen in perspective.
+fn seen(x: f32, y: f32, z: f32, yaw: f32, pitch: f32, cx: f32, cy: f32, size: f32) -> (f32, f32) {
+    let x1: f32 = x * std.f32.cos(yaw) + z * std.f32.sin(yaw)
+    let z1: f32 = z * std.f32.cos(yaw) - x * std.f32.sin(yaw)
+    let y1: f32 = y * std.f32.cos(pitch) - z1 * std.f32.sin(pitch)
+    let z2: f32 = y * std.f32.sin(pitch) + z1 * std.f32.cos(pitch)
+    let k: f32 = 4.0 / (4.0 - z2) * size
+    (cx + x1 * k, cy + y1 * k)
+}
+
+fn edge3(mut c: ui.canvas.Ctx, a: (f32, f32, f32), b: (f32, f32, f32), yaw: f32, pitch: f32, cx: f32, cy: f32, size: f32, color: ui.Color) {
+    let (ax, ay) = seen(a.0, a.1, a.2, yaw, pitch, cx, cy, size)
+    let (bx, by) = seen(b.0, b.1, b.2, yaw, pitch, cx, cy, size)
+    ink(mut c, ax, ay, bx, by, color, 1.8)
+}
+
+/// A spinning cube with an octahedron turning the other way inside it: the works.
+fn wire_engine(mut c: ui.canvas.Ctx, cx: f32, cy: f32, size: f32, frame: u64, color: ui.Color) {
+    let yaw: f32 = frame.to_f32() * 0.09
+    let pitch: f32 = frame.to_f32() * 0.05
+    for i in 0..4u64 {
+        let a: f32 = i.to_f32() * 1.5708 + 0.7854
+        let b: f32 = a + 1.5708
+        let (ax, az) = (std.f32.cos(a), std.f32.sin(a))
+        let (bx, bz) = (std.f32.cos(b), std.f32.sin(b))
+        edge3(mut c, (ax, -0.7, az), (bx, -0.7, bz), yaw, pitch, cx, cy, size, color)
+        edge3(mut c, (ax, 0.7, az), (bx, 0.7, bz), yaw, pitch, cx, cy, size, color)
+        edge3(mut c, (ax, -0.7, az), (ax, 0.7, az), yaw, pitch, cx, cy, size, color)
+        let (ix, iz) = (ax * 0.55, az * 0.55)
+        let (jx, jz) = (bx * 0.55, bz * 0.55)
+        let back: f32 = 0.0 - yaw * 2.3
+        edge3(mut c, (ix, 0.0, iz), (jx, 0.0, jz), back, pitch, cx, cy, size, color)
+        edge3(mut c, (ix, 0.0, iz), (0.0, -0.6, 0.0), back, pitch, cx, cy, size, color)
+        edge3(mut c, (ix, 0.0, iz), (0.0, 0.6, 0.0), back, pitch, cx, cy, size, color)
+    }
+}
+
+/// What the screen draws behind its words. `scene` is 0 idle, 1 ready, 2 working,
+/// 3 done, 4 jammed; `part` is how far the job is, 0 to 1.
+fn lcd_paint(mut c: ui.canvas.Ctx, w: f32, h: f32, scene: u64, frame: u64, part: f32) {
+    let glow: u32 = if scene == 4 { 0xFF8A7A } else { 0x8CF5B0 }
+    // Scan lines, with one brighter band rolling down the tube.
+    let band: f32 = (frame % 90).to_f32() / 90.0 * h
+    loop (y: f32 = 6.0) {
+        if y >= h { break }
+        let near: bool = std.f32.abs(y - band) < 10.0
+        ink(mut c, 8.0, y, w - 8.0, y, solid(glow, if near { 0.09 } else { 0.035 }), 1.0)
+        continue(y + 7.0)
+    }
+    if scene == 2 {
+        wire_engine(mut c, w - 92.0, h * 0.42, 50.0, frame, solid(glow, 0.9))
+        let full: f32 = w - 44.0
+        ink(mut c, 22.0, h - 22.0, 22.0 + full, h - 22.0, solid(glow, 0.18), 12.0)
+        ink(mut c, 22.0, h - 22.0, 22.0 + full * part, h - 22.0, solid(glow, 1.0), 12.0)
+    }
+    if scene == 4 {
+        // Torn lines that jump about.
+        for i in 0..7u64 {
+            let y: f32 = noise(frame / 3 * 31 + i) * h
+            let x: f32 = noise(frame / 3 * 17 + i) * w * 0.7
+            ink(mut c, x, y, x + 20.0 + noise(frame + i) * 90.0, y, solid(glow, 0.3), 3.0)
+        }
+    }
+}
+
+/// A flat disc, built as a fan of triangles.
+fn disc(mut c: ui.canvas.Ctx, cx: f32, cy: f32, r: f32, color: ui.Color) {
+    let n: u64 = 36
+    for i in 0..n {
+        let a: f32 = i.to_f32() / n.to_f32() * 6.2831853
+        let b: f32 = (i + 1).to_f32() / n.to_f32() * 6.2831853
+        c.tri_solid(pt(cx, cy), pt(cx + std.f32.cos(a) * r, cy + std.f32.sin(a) * r), pt(cx + std.f32.cos(b) * r, cy + std.f32.sin(b) * r), color, 40u32)
+    }
+}
+
+/// The big round button, `down` points pushed in.
+fn big_button(mut c: ui.canvas.Ctx, face: u32, side: u32, down: f32) {
+    disc(mut c, 84.0, 90.0, 78.0, solid(0xCFCCC3, 1.0))
+    disc(mut c, 84.0, 90.0, 64.0, solid(side, 1.0))
+    disc(mut c, 84.0, 80.0 + down, 63.0, solid(face, 1.0))
+}
+
+/// The saw-toothed end of a receipt.
+fn torn(mut c: ui.canvas.Ctx, w: f32) {
+    let teeth: u64 = std.num.max((w / 11.0).to_u64(), 1)
+    let step: f32 = w / teeth.to_f32()
+    let white: ui.Color = solid(0xFFFFFF, 1.0)
+    for i in 0..std.num.min(teeth, 120) {
+        let x: f32 = i.to_f32() * step
+        c.tri_solid(pt(x, 0.0), pt(x + step, 0.0), pt(x + step * 0.5, 7.0), white, 8u32)
+    }
+}

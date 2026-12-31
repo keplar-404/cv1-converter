@@ -1,0 +1,635 @@
+namespace conv
+
+// Data formats. Every reader produces a std.json.Value and every writer takes one,
+// so any data format converts to any other.
+
+/// A conversion that could not be done, with a message for the user.
+pub struct Oops { pub msg: str }
+
+fn str_value(s: str) -> std.json.Value { .Str { value: s.clone() } }
+fn num_value(s: str) -> std.json.Value { .Number { value: std.json.Number { text: s.clone() } } }
+
+fn parse_json(text: str) -> std.json.Value fails { Oops } {
+    try { std.json.decode<std.json.Value>(text)? } catch { _ => fail Oops { msg: "not valid JSON" } }
+}
+
+fn utf8(bytes: [u8]) -> str fails { Oops } {
+    let start: u64 = if bytes.len >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { 3 } else { 0 }
+    try { std.text.from_utf8_slice(bytes[start..bytes.len])? } catch { _ => fail Oops { msg: "the file is not UTF-8 text" } }
+}
+
+fn at(items: buf<std.json.Value>, i: u64) -> std.json.Value {
+    if i < items.len() { items[i].clone() } else { .Null }
+}
+
+// ---- readers ----
+
+fn read_jsonl(text: str) -> std.json.Value fails { Oops } {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for line in text.lines() {
+        if !line.trim().is_empty() { items.push(parse_json(line)?) }
+    }
+    .List { items: move items }
+}
+
+fn yaml_value(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> std.json.Value fails { Oops } {
+    if depth > 100 { fail Oops { msg: "YAML nested too deeply" } }
+    match doc.kind(id) {
+        .Map => {
+            let o: std.json.ObjectBuilder = std.json.object()
+            let next: Option<yaml.NodeId> = doc.first_child(id)
+            loop (k: Option<yaml.NodeId> = next) {
+                if k is .Some(key) {
+                    if doc.next_sibling(key) is .Some(val) {
+                        let child: std.json.Value = yaml_value(doc, val, depth + 1)?
+                        o.push(doc.as_str(key) ?? "", child)
+                        continue(doc.next_sibling(val))
+                    } else {
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+            o.finish()
+        }
+        .Seq => {
+            let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            loop (c: Option<yaml.NodeId> = doc.first_child(id)) {
+                if c is .Some(child) {
+                    items.push(yaml_value(doc, child, depth + 1)?)
+                    continue(doc.next_sibling(child))
+                } else {
+                    break
+                }
+            }
+            .List { items: move items }
+        }
+        .Scalar => {
+            let text: str = doc.as_str(id) ?? ""
+            if doc.scalar_style(id) is .Plain { plain_value(text) } else { str_value(text) }
+        }
+        .Alias => if doc.resolve(id) is .Some(t) { yaml_value(doc, t, depth + 1)? } else { .Null }
+        .Doc => if doc.first_child(id) is .Some(c) { yaml_value(doc, c, depth + 1)? } else { .Null }
+    }
+}
+
+/// An unquoted scalar: null, a boolean, a JSON number, or else text.
+fn plain_value(text: str) -> std.json.Value {
+    match text {
+        "" | "~" | "null" | "Null" | "NULL" => .Null
+        "true" | "True" | "TRUE" => .Bool { value: true }
+        "false" | "False" | "FALSE" => .Bool { value: false }
+        _ => {
+            let parsed: Option<std.json.Value> = (try std.json.decode<std.json.Value>(text)).ok()
+            if parsed is .Some(v) {
+                match v {
+                    .Number { .. } => num_value(text)
+                    _ => str_value(text)
+                }
+            } else {
+                str_value(text)
+            }
+        }
+    }
+}
+
+fn read_yaml(bytes: [u8]) -> std.json.Value fails { Oops } {
+    let doc: yaml.Doc = try { yaml.Doc.parse(utf8(bytes)?)? } catch { _ => fail Oops { msg: "not valid YAML" } }
+    if doc.root_id() is .Some(root) { yaml_value(doc, root, 0)? } else { .Null }
+}
+
+fn read_toml(text: str) -> std.json.Value fails { Oops } {
+    let doc: toml.Value = try { toml.parse(text)? } catch { _ => fail Oops { msg: "not valid TOML" } }
+    parse_json(toml.encode_json(doc, false))?
+}
+
+/// CSV or TSV rows. The first row names the columns.
+fn read_csv(bytes: [u8], opts: csv.Options) -> std.json.Value fails { Oops } {
+    let cur: csv.Cursor = csv.Cursor.new(csv.bom_len(bytes), 1)
+    let rec: csv.OwnedRecord = csv.OwnedRecord.new()
+    let header: Vec<str> = []
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    loop {
+        let more: bool = try { cur.next_record(bytes, opts, mut rec)?.is_some() } catch { _ => fail Oops { msg: "not valid CSV/TSV" } }
+        if !more { break }
+        let fields: Vec<str> = []
+        for i in 0..rec.len() {
+            fields.push(utf8(rec.field(i))?)
+        }
+        if header.is_empty() {
+            header = move fields
+        } else {
+            let o: std.json.ObjectBuilder = std.json.object()
+            let width: u64 = std.num.max(header.len(), fields.len())
+            for i in 0..width {
+                let key: str = header.get(i) ?? "column${i + 1}"
+                let val: str = fields.get(i) ?? ""
+                o.push(key, str_value(val))
+            }
+            items.push(o.finish())
+        }
+    }
+    .List { items: move items }
+}
+
+fn msgpack_value(v: msgpack.Value) -> std.json.Value {
+    match v {
+        .Nil => .Null
+        .Bool(b) => .Bool { value: b }
+        .Int(n) => num_value("$n")
+        .Uint(n) => num_value("$n")
+        .F32(n) => plain_value("$n")
+        .F64(n) => plain_value("$n")
+        .Str(s) => str_value(s)
+        .Bin(b) => str_value(std.enc.base64_str(b.view_of(), .Standard))
+        .Array(a) => {
+            let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for x in a { items.push(msgpack_value(x)) }
+            .List { items: move items }
+        }
+        .Map(entries) => {
+            let o: std.json.ObjectBuilder = std.json.object()
+            for e in entries { o.push(key_text(msgpack_value(e.key)), msgpack_value(e.value)) }
+            o.finish()
+        }
+        .Ext(_) => .Null
+        .Timestamp(_) => .Null
+    }
+}
+
+fn cbor_value(v: cbor.Value) -> std.json.Value {
+    match v {
+        .Unsigned { v: n } => num_value("$n")
+        .Negative { v: n } => num_value("-${n + 1}")
+        .Bytes { v: b } => str_value(std.enc.base64_str(b.view_of(), .Standard))
+        .Text { v: s } => str_value(s)
+        .Array { items: a } => {
+            let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for x in a { items.push(cbor_value(x)) }
+            .List { items: move items }
+        }
+        .Map { entries } => {
+            let o: std.json.ObjectBuilder = std.json.object()
+            for e in entries { o.push(key_text(cbor_value(e.key)), cbor_value(e.value)) }
+            o.finish()
+        }
+        .Tag { value, .. } => {
+            let inner = value.clone()
+            cbor_value(inner.take())
+        }
+        .Bool { v: b } => .Bool { value: b }
+        .Null => .Null
+        .Undefined => .Null
+        .Simple { v: n } => num_value("$n")
+        .Float { v: n } => plain_value("$n")
+    }
+}
+
+/// XML to values: attributes become "@name", text "#text", repeated tags a list.
+struct Node {
+    name: str
+    keys: Vec<str>
+    vals: Vec<std.json.Value>
+    text: str
+}
+
+fn node_value(n: Node) -> std.json.Value {
+    if n.keys.is_empty() { return str_value(n.text.trim()) }
+    let o: std.json.ObjectBuilder = std.json.object()
+    let done: std.Set<str> = std.Set.new<str>()
+    for i in 0..n.keys.len() {
+        let k: str = n.keys[i].clone()
+        if done.contains(k) { continue }
+        let _ = done.insert(k.clone())
+        let same: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        for j in i..n.keys.len() {
+            if (n.keys[j].clone()) == k { same.push(n.vals.get(j) ?? .Null) }
+        }
+        if same.len() == 1 {
+            o.push(k, n.vals.get(i) ?? .Null)
+        } else {
+            o.push(k, .List { items: move same })
+        }
+    }
+    if !n.text.trim().is_empty() { o.push("#text", str_value(n.text.trim())) }
+    o.finish()
+}
+
+fn read_xml(bytes: [u8]) -> std.json.Value fails { Oops } {
+    let s: xml.Scanner = xml.Scanner.new()
+    s.push(bytes)
+    s.finish()
+    let stack: Vec<Node> = [Node { name: "", keys: [], vals: [], text: "" }]
+    loop {
+        let step: xml.Step = try { s.next()? } catch { _ => fail Oops { msg: "not valid XML" } }
+        if step is .Token { token } {
+            let buf: [u8] = s.buffer()
+            match token.kind {
+                .StartTag | .EmptyTag => {
+                    let node: Node = Node { name: utf8(token.qualified(buf))?, keys: [], vals: [], text: "" }
+                    let attrs: xml.Attributes = token.attrs(buf)
+                    loop {
+                        if attrs.next(buf) is .Some(a) {
+                            node.keys.push("@${utf8(a.qualified(buf))?}")
+                            node.vals.push(str_value(a.value(buf)))
+                        } else {
+                            break
+                        }
+                    }
+                    if token.kind is .EmptyTag {
+                        attach(mut stack, move node)?
+                    } else {
+                        stack.push(move node)
+                    }
+                }
+                .EndTag => {
+                    let node: Node = try { stack.pop()? } catch { _ => fail Oops { msg: "unbalanced XML" } }
+                    attach(mut stack, move node)?
+                }
+                .Text => {
+                    let top: Node = try { stack.pop()? } catch { _ => fail Oops { msg: "unbalanced XML" } }
+                    top.text.push(xml.decode(token.content(buf)))
+                    stack.push(move top)
+                }
+                .Cdata => {
+                    let top: Node = try { stack.pop()? } catch { _ => fail Oops { msg: "unbalanced XML" } }
+                    top.text.push(utf8(token.content(buf))?)
+                    stack.push(move top)
+                }
+                .Comment | .Pi | .Declaration => {}
+            }
+        } else {
+            break
+        }
+    }
+    if stack.len() != 1 { fail Oops { msg: "unbalanced XML" } }
+    let root: Node = try { stack.pop()? } catch { _ => fail Oops { msg: "empty XML" } }
+    node_value(root)
+}
+
+fn attach(mut stack: Vec<Node>, move node: Node) fails { Oops } {
+    let parent: Node = try { stack.pop()? } catch { _ => fail Oops { msg: "unbalanced XML" } }
+    parent.keys.push(node.name.clone())
+    parent.vals.push(node_value(node))
+    stack.push(move parent)
+}
+
+pub fn read_data(format: str, bytes: [u8]) -> std.json.Value fails { Oops } {
+    match format {
+        "json" => parse_json(utf8(bytes)?)?
+        "jsonl" => read_jsonl(utf8(bytes)?)?
+        "yaml" => read_yaml(bytes)?
+        "toml" => read_toml(utf8(bytes)?)?
+        "csv" => read_csv(bytes, csv.Options.rfc4180())?
+        "tsv" => read_csv(bytes, csv.Options.tsv())?
+        "xml" => read_xml(bytes)?
+        "msgpack" => msgpack_value(try { msgpack.decode_value(bytes)? } catch { _ => fail Oops { msg: "not valid MessagePack" } })
+        "xlsx" => read_xlsx(bytes)?
+        "ods" => read_ods(bytes)?
+        "cbor" => cbor_value(try { cbor.decode(bytes)? } catch { _ => fail Oops { msg: "not valid CBOR" } })
+        _ => fail Oops { msg: "unknown data format $format" }
+    }
+}
+
+// ---- writers ----
+
+/// A value as one line of text: strings unquoted, containers as JSON.
+fn key_text(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone()
+        .Null => ""
+        _ => std.json.encode(v)
+    }
+}
+
+fn pad(n: u64) -> str {
+    let s: str = ""
+    for _i in 0..n { s.push("  ") }
+    s
+}
+
+fn yaml_lines(v: std.json.Value, depth: u64, mut out: str) {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k: str = keys[i].clone()
+                out.push(pad(depth))
+                out.push(std.json.encode(str_value(k)))
+                out.push(":")
+                yaml_child(at(values, i), depth, mut out)
+            }
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                out.push(pad(depth))
+                out.push("-")
+                yaml_child(at(items, i), depth, mut out)
+            }
+        }
+        _ => {
+            out.push(std.json.encode(v))
+            out.push("\n")
+        }
+    }
+}
+
+fn yaml_child(v: std.json.Value, depth: u64, mut out: str) {
+    let nested: bool = match v {
+        .Object { keys, .. } => keys.len() > 0
+        .List { items } => items.len() > 0
+        _ => false
+    }
+    if nested {
+        out.push("\n")
+        yaml_lines(v, depth + 1, mut out)
+    } else {
+        out.push(" ")
+        out.push(std.json.encode(v))
+        out.push("\n")
+    }
+}
+
+/// One TOML value written inline; TOML has no null, so nulls are dropped.
+fn toml_inline(v: std.json.Value) -> str {
+    match v {
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            for i in 0..keys.len() {
+                let x: std.json.Value = at(values, i)
+                if !(x is .Null) { parts.push("${std.json.encode(str_value(keys[i].clone()))} = ${toml_inline(x)}") }
+            }
+            "{ ${std.text.join(parts, ", ")} }"
+        }
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() {
+                let x: std.json.Value = at(items, i)
+                if !(x is .Null) { parts.push(toml_inline(x)) }
+            }
+            "[${std.text.join(parts, ", ")}]"
+        }
+        _ => std.json.encode(v)
+    }
+}
+
+fn write_toml(v: std.json.Value) -> str {
+    let out: str = ""
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let x: std.json.Value = at(values, i)
+                if !(x is .Null) { out.push("${std.json.encode(str_value(keys[i].clone()))} = ${toml_inline(x)}\n") }
+            }
+        }
+        // A TOML file must be a table, so anything else goes under "items".
+        _ => out.push("items = ${toml_inline(v)}\n")
+    }
+    out
+}
+
+/// Rows and columns for CSV, Markdown and HTML tables. Row 0 is the header.
+pub fn table(v: std.json.Value) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = []
+    match v {
+        .List { items } => {
+            let columns: Vec<str> = []
+            for i in 0..items.len() {
+                if at(items, i) is .Object { keys, .. } {
+                    for j in 0..keys.len() {
+                        let k: str = keys[j].clone()
+                        if !columns.contains(k) { columns.push(k) }
+                    }
+                }
+            }
+            if columns.is_empty() {
+                // A list of lists is already a table; a list of scalars is one column.
+                if items.len() > 0 && !(at(items, 0) is .List { .. }) { rows.push(["value"]) }
+                for i in 0..items.len() {
+                    let row: Vec<str> = []
+                    let item: std.json.Value = at(items, i)
+                    if item is .List { items: cells } {
+                        for j in 0..cells.len() { row.push(key_text(at(cells, j))) }
+                    } else {
+                        row.push(key_text(item))
+                    }
+                    rows.push(move row)
+                }
+            } else {
+                rows.push(columns.clone())
+                for i in 0..items.len() {
+                    let item: std.json.Value = at(items, i)
+                    let row: Vec<str> = []
+                    for c in columns {
+                        let cell: std.json.Value = try { item.get(c)? } catch { _ => .Null }
+                        row.push(key_text(cell))
+                    }
+                    rows.push(move row)
+                }
+            }
+        }
+        .Object { keys, values } => {
+            // {"items": [...]} (as TOML and XML produce) is the table inside it.
+            if keys.len() == 1 {
+                let only: std.json.Value = at(values, 0)
+                if (only is .List { .. }) || (only is .Object { .. }) { return table(only) }
+            }
+            rows.push(["key", "value"])
+            for i in 0..keys.len() { rows.push([keys[i].clone(), key_text(at(values, i))]) }
+        }
+        _ => {
+            rows.push(["value"])
+            rows.push([key_text(v)])
+        }
+    }
+    rows
+}
+
+fn write_csv(v: std.json.Value, delimiter: str) -> str {
+    let out: str = ""
+    for row in table(v) {
+        let cells: Vec<str> = []
+        for c in row {
+            if c.contains(delimiter) || c.contains("\"") || c.contains("\n") || c.contains("\r") {
+                cells.push("\"${c.replace("\"", "\"\"")}\"")
+            } else {
+                cells.push(c.clone())
+            }
+        }
+        out.push(std.text.join(cells, delimiter))
+        out.push("\r\n")
+    }
+    out
+}
+
+pub fn esc(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+fn xml_name(k: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..k.len() {
+        let b: u8 = k.byte(i)
+        let letter: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+        let other: bool = (b >= '0' && b <= '9') || b == '-' || b == '.'
+        if letter || (other && i > 0) {
+            out.push_byte(b)
+        } else if other {
+            out.push_byte('_')
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    let name: str = out.to_str() ?? "item"
+    if name.is_empty() { "item" } else { name }
+}
+
+fn xml_element(name: str, v: std.json.Value, depth: u64, mut out: str) {
+    match v {
+        .List { items } => {
+            for i in 0..items.len() { xml_element(name, at(items, i), depth, mut out) }
+        }
+        .Object { keys, values } => {
+            out.push("${pad(depth)}<$name")
+            for i in 0..keys.len() {
+                let k: str = keys[i].clone()
+                if k.starts_with("@") { out.push(" ${xml_name(k[1..k.len()])}=\"${esc(key_text(at(values, i)))}\"") }
+            }
+            out.push(">\n")
+            for i in 0..keys.len() {
+                let k: str = keys[i].clone()
+                if k == "#text" {
+                    out.push("${pad(depth + 1)}${esc(key_text(at(values, i)))}\n")
+                } else if !k.starts_with("@") {
+                    xml_element(xml_name(k), at(values, i), depth + 1, mut out)
+                }
+            }
+            out.push("${pad(depth)}</$name>\n")
+        }
+        _ => out.push("${pad(depth)}<$name>${esc(key_text(v))}</$name>\n")
+    }
+}
+
+fn write_xml(v: std.json.Value) -> str {
+    let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    // One top-level key is already a root element; otherwise wrap in <root>.
+    if v is .Object { keys, values } {
+        if keys.len() == 1 && !(at(values, 0) is .List { .. }) {
+            xml_element(xml_name(keys[0].clone()), at(values, 0), 0, mut out)
+            return out
+        }
+    }
+    if v is .List { .. } {
+        out.push("<root>\n")
+        xml_element("item", v, 1, mut out)
+        out.push("</root>\n")
+    } else {
+        xml_element("root", v, 0, mut out)
+    }
+    out
+}
+
+fn msgpack_from(v: std.json.Value) -> msgpack.Value {
+    match v {
+        .Null => .Nil
+        .Bool { value } => .Bool(value)
+        .Number { value } => {
+            let text: str = value.text.clone()
+            let as_int: Option<i64> = (try std.num.parse_i64(text)).ok()
+            if as_int is .Some(n) { .Int(n) } else { .F64(std.num.parse_f64(text) ?? 0.0) }
+        }
+        .Str { value } => .Str(value.clone())
+        .List { items } => {
+            let a: Vec<msgpack.Value> = []
+            for i in 0..items.len() { a.push(msgpack_from(at(items, i))) }
+            .Array(move a)
+        }
+        .Object { keys, values } => {
+            let m: Vec<msgpack.Entry> = []
+            for i in 0..keys.len() {
+                m.push(msgpack.Entry { key: .Str(keys[i].clone()), value: msgpack_from(at(values, i)) })
+            }
+            .Map(move m)
+        }
+    }
+}
+
+fn cbor_from(v: std.json.Value) -> cbor.Value {
+    match v {
+        .Null => .Null
+        .Bool { value } => .Bool { v: value }
+        .Number { value } => {
+            let text: str = value.text.clone()
+            let as_int: Option<i64> = (try std.num.parse_i64(text)).ok()
+            if as_int is .Some(n) {
+                if n >= 0 { .Unsigned { v: n.to_u64() } } else { .Negative { v: (-(n + 1)).to_u64() } }
+            } else {
+                .Float { v: std.num.parse_f64(text) ?? 0.0 }
+            }
+        }
+        .Str { value } => .Text { v: value.clone() }
+        .List { items } => {
+            let a: Vec<cbor.Value> = []
+            for i in 0..items.len() { a.push(cbor_from(at(items, i))) }
+            .Array { items: move a }
+        }
+        .Object { keys, values } => {
+            let m: Vec<cbor.MapEntry> = []
+            for i in 0..keys.len() {
+                m.push(cbor.MapEntry { key: .Text { v: keys[i].clone() }, value: cbor_from(at(values, i)) })
+            }
+            .Map { entries: move m }
+        }
+    }
+}
+
+pub fn write_data(format: str, v: std.json.Value) -> Vec<u8> fails { Oops } {
+    match format {
+        "json" => {
+            let flat: str = std.json.encode(v)
+            std.bytes.of_str(try { std.json.format_pretty(flat)? } catch { _ => flat.clone() })
+        }
+        "jsonl" => {
+            let out: str = ""
+            if v is .List { items } {
+                for i in 0..items.len() {
+                    out.push(std.json.encode(at(items, i)))
+                    out.push("\n")
+                }
+            } else {
+                out.push(std.json.encode(v))
+                out.push("\n")
+            }
+            std.bytes.of_str(out)
+        }
+        "yaml" => {
+            let out: str = ""
+            yaml_lines(v, 0, mut out)
+            std.bytes.of_str(out)
+        }
+        "toml" => std.bytes.of_str(write_toml(v))
+        "csv" => std.bytes.of_str(write_csv(v, ","))
+        "tsv" => std.bytes.of_str(write_csv(v, "\t"))
+        "xml" => std.bytes.of_str(write_xml(v))
+        "msgpack" => try { msgpack.encode_value(msgpack_from(v))? } catch { _ => fail Oops { msg: "cannot write MessagePack" } }
+        "xlsx" => write_xlsx(v)?
+        "ods" => write_ods(v)?
+        "cbor" => try { cbor.encode(cbor_from(v))? } catch { _ => fail Oops { msg: "cannot write CBOR" } }
+        _ => fail Oops { msg: "unknown data format $format" }
+    }
+}
+
+fn round_trip(format: str) -> bool fails { Oops } {
+    let src: str = "[{\"name\":\"a, \\\"b\\\"\",\"n\":\"1\"},{\"name\":\"<c>\",\"n\":\"2\"}]"
+    let bytes: Vec<u8> = write_data(format, parse_json(src)?)?
+    let back: std.json.Value = read_data(format, bytes.view_of())?
+    let t: Vec<Vec<str>> = table(back)
+    t.len() == 3 && (t.get_cloned(2) ?? []).contains("<c>")
+}
+
+test "every data format round-trips a table" {
+    for f in data_in() {
+        assert round_trip(f) ?? false
+    }
+}

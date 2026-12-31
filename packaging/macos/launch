@@ -1,0 +1,4 @@
+#!/bin/sh
+# Apps opened from Finder get a short PATH; add where Homebrew and MacPorts put ffmpeg.
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:/opt/local/bin"
+exec "$(dirname "$0")/converter" "$@"

@@ -1,0 +1,168 @@
+namespace conv
+
+// Background work. The window never converts or shows a dialog itself: it starts
+// another copy of this program, which reports back through a small file in TEMP.
+//
+//   converter --job FILE     FILE holds the target, the dials, then one input path per line
+//                            ("each": a tab and that file's own format follow it)
+//   converter --pick HOW FILE   HOW is files, folder or clipboard
+//
+// The report is appended line by line: "ok<TAB>output", "err<TAB>input<TAB>reason",
+// "file<TAB>path" (from --pick) and finally "end".
+
+/// The pseudo-target that packs every chosen file into one zip.
+pub const BUNDLE: str = "one zip"
+
+fn file_name(path: str) -> str {
+    let parts: Vec<str> = path.replace("\\", "/").split("/")
+    parts.get(parts.len() - 1) ?? ""
+}
+
+fn lines_of(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(path) catch { _ => "" }
+    let out: Vec<str> = []
+    // Only whole lines count: a report may be read while it is being written.
+    let pieces: Vec<str> = text.replace("\u{feff}", "").replace("\r", "").split("\n")
+    for i in 0..pieces.len() {
+        if i + 1 < pieces.len() { out.push(pieces.get_cloned(i) ?? "") }
+    }
+    out
+}
+
+fn write_text(path: str, text: str) needs { std.sys.Fs } {
+    std.sys.Fs.write(path, std.bytes.of_str(text)) catch { _ => {} }
+}
+
+/// All chosen files in one new zip beside the first of them.
+fn bundle(files: Vec<str>) -> str needs { std.sys.Fs } fails { Oops } {
+    let names: Vec<str> = []
+    let archive = zip.Archive.new()
+    for path in files {
+        let name: str = file_name(path)
+        loop (n: u64 = 2) {
+            if !names.contains(name) { break }
+            name = "$n-${file_name(path)}"
+            continue(n + 1)
+        }
+        names.push(name.clone())
+        let data: Vec<u8> = try { std.sys.Fs.read(path)? } catch { _ => fail Oops { msg: "cannot read ${file_name(path)}" } }
+        try { archive.put(name, data.view_of(), .Deflated)? } catch { _ => fail Oops { msg: "cannot add ${file_name(path)}" } }
+    }
+    let first: str = files.get_cloned(0) ?? ""
+    let folder: str = first.replace("\\", "/")[0..first.len() - file_name(first).len()].clone()
+    let out: str = "${folder}bundle.zip"
+    loop (n: u64 = 1) {
+        let taken: bool = std.sys.Fs.exists(out) catch { _ => false }
+        if !taken { break }
+        out = "$folder($n) bundle.zip"
+        continue(n + 1)
+    }
+    let made: Vec<u8> = zip.Archive.to_bytes(archive)
+    try { std.sys.Fs.write(out, made)? } catch { _ => fail Oops { msg: "cannot write $out" } }
+    out
+}
+
+/// The kind of one combined file a set can become: "pdf", or "" when they cannot be joined.
+pub fn join_kind(files: Vec<str>) -> str {
+    if files.len() < 2 { return "" }
+    let pictures: bool = true
+    let texts: bool = true
+    for f in files {
+        let e: str = ext_of(f)
+        if !(image_out().contains(e) || e == "svg") || e == "avif" { pictures = false }
+        if !(doc_in().contains(e) || data_in().contains(e)) { texts = false }
+    }
+    if pictures { "pictures" } else if texts { "texts" } else { "" }
+}
+
+/// Where the combined file goes: beside the first file, overwriting nothing.
+fn free_path(first: str, name: str) -> str needs { std.sys.Fs } {
+    let folder: str = first.replace("\\", "/")[0..first.len() - file_name(first).len()].clone()
+    let out: str = "$folder$name"
+    loop (n: u64 = 1) {
+        let taken: bool = std.sys.Fs.exists(out) catch { _ => false }
+        if !taken { break }
+        out = "$folder($n) $name"
+        continue(n + 1)
+    }
+    out
+}
+
+/// All the files as one: pictures become pages of a PDF, documents follow each other.
+fn join(files: Vec<str>, target: str, tune: Tune) -> str needs { std.sys.Fs } fails { Oops } {
+    let kind: str = join_kind(files)
+    let pictures: Vec<image.Image> = []
+    let body: str = ""
+    for path in files {
+        let data: Vec<u8> = try { std.sys.Fs.read(path)? } catch { _ => fail Oops { msg: "cannot read ${file_name(path)}" } }
+        if kind == "pictures" {
+            if target != "pdf" { fail Oops { msg: "pictures can only be joined into a PDF" } }
+            pictures.push(dialled(ext_of(path), data.view_of(), tune)?)
+        } else if kind == "texts" {
+            body.push("<h1>${file_name(path)}</h1>\n")
+            body.push(source_html(ext_of(path), data.view_of())?)
+            body.push("\n")
+        } else {
+            fail Oops { msg: "these files cannot be joined" }
+        }
+    }
+    let made: Vec<u8> = if kind == "pictures" {
+        try { pictures_pdf(pictures, jpeg_quality(tune))? } catch { _ => fail Oops { msg: "cannot build the PDF" } }
+    } else {
+        write_doc("html", target, std.bytes.of_str(body).view_of(), "combined")?
+    }
+    let out: str = free_path(files.get_cloned(0) ?? "", "combined.$target")
+    try { std.sys.Fs.write(out, made)? } catch { _ => fail Oops { msg: "cannot write $out" } }
+    out
+}
+
+/// Converts every file of a job, updating the report after each one.
+pub fn run_job(job: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let lines: Vec<str> = lines_of(job)
+    let target: str = lines.get_cloned(0) ?? ""
+    let dials: Vec<str> = (lines.get_cloned(1) ?? "").split(" ")
+    let tune: Tune = Tune {
+        quality: std.num.parse_u64(dials.get_cloned(0) ?? "") ?? 0,
+        size: std.num.parse_u64(dials.get_cloned(1) ?? "") ?? 100,
+        turn: std.num.parse_u64(dials.get_cloned(2) ?? "") ?? 0,
+    }
+    // Each file line is the path, with its own format after a tab.
+    let files: Vec<str> = []
+    let wants: Vec<str> = []
+    for i in 2..lines.len() {
+        let parts: Vec<str> = (lines.get_cloned(i) ?? "").split("\t")
+        files.push(parts.get_cloned(0) ?? "")
+        wants.push(parts.get_cloned(1) ?? target.clone())
+    }
+    let report: str = ""
+    if target == BUNDLE || target.starts_with("join:") {
+        let done: Result<str, Oops> = if target == BUNDLE { try bundle(files) } else { try join(files, target[5..target.len()].clone(), tune) }
+        match done {
+            .Ok(out) => report.push("ok\t$out\t\n")
+            .Err(e) => report.push("err\t\t${e.msg}\n")
+        }
+    } else {
+        for i in 0..files.len() {
+            let path: str = files.get_cloned(i) ?? ""
+            let want: str = wants.get_cloned(i) ?? ""
+            let stop: bool = std.sys.Fs.exists("$job.cancel") catch { _ => false }
+            if stop { break }
+            let done: Result<str, Oops> = try convert_tuned(path, want, tune)
+            match done {
+                .Ok(out) => report.push("ok\t$out\t$path\n")
+                .Err(e) => report.push("err\t$path\t${e.msg}\n")
+            }
+            write_text("$job.report", report)
+        }
+    }
+    report.push("end\n")
+    write_text("$job.report", report)
+}
+
+/// Shows a dialog (HOW is files, files:EXT or folder) and reports the choice.
+pub fn run_pick(how: str, job: str) needs { std.sys.Fs, Desk } {
+    let report: str = ""
+    for f in Desk.choose(how) { report.push("file\t$f\n") }
+    report.push("end\n")
+    write_text("$job.report", report)
+}

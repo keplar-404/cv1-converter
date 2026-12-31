@@ -1,0 +1,26 @@
+Package {
+    name: "conv"
+    version: "0.1.0"
+    entry: "conv.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+        Dep { name: "yaml", source: .Blood },
+        Dep { name: "toml", source: .Blood },
+        Dep { name: "csv", source: .Blood },
+        Dep { name: "xml", source: .Blood },
+        Dep { name: "msgpack", source: .Blood },
+        Dep { name: "cbor", source: .Blood },
+        Dep { name: "md", source: .Blood },
+        Dep { name: "html", source: .Blood },
+        Dep { name: "pdf", source: .Blood },
+        Dep { name: "image", source: .Blood },
+        Dep { name: "svg", source: .Blood },
+        Dep { name: "zip", source: .Blood },
+        Dep { name: "tar", source: .Blood },
+        Dep { name: "brotli", source: .Blood },
+        Dep { name: "lz4", source: .Blood },
+        Dep { name: "xz", source: .Blood },
+    ]
+}

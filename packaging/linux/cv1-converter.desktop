@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=CV-1 Converter
+Comment=Convert files between formats
+Exec=converter %F
+Icon=cv1-converter
+Categories=Utility;FileTools;
+Terminal=false

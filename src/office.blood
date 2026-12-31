@@ -1,0 +1,641 @@
+namespace conv
+
+// Office formats: DOCX, ODT, RTF, PPTX (text in), XLSX and ODS.
+// All but RTF are zip files holding XML.
+
+/// One XML parsing event: a start tag, an end tag or a run of text.
+struct Ev {
+    kind: u8
+    name: str
+    text: str
+    keys: Vec<str>
+    vals: Vec<str>
+}
+
+const OPEN: u8 = 0
+const CLOSE: u8 = 1
+const TEXT: u8 = 2
+
+fn attr_of(e: Ev, key: str) -> str {
+    for i in 0..e.keys.len() {
+        if (e.keys.get_cloned(i) ?? "") == key { return e.vals.get_cloned(i) ?? "" }
+    }
+    ""
+}
+
+fn events(bytes: [u8]) -> Vec<Ev> fails { Oops } {
+    let s: xml.Scanner = xml.Scanner.new()
+    s.push(bytes)
+    s.finish()
+    let out: Vec<Ev> = []
+    loop {
+        let step: xml.Step = try { s.next()? } catch { _ => fail Oops { msg: "damaged document XML" } }
+        if step is .Token { token } {
+            let buf: [u8] = s.buffer()
+            match token.kind {
+                .StartTag | .EmptyTag => {
+                    let name: str = utf8(token.qualified(buf))?
+                    let e: Ev = Ev { kind: OPEN, name: name.clone(), text: "", keys: [], vals: [] }
+                    let attrs: xml.Attributes = token.attrs(buf)
+                    loop {
+                        if attrs.next(buf) is .Some(a) {
+                            e.keys.push(utf8(a.qualified(buf))?)
+                            e.vals.push(a.value(buf))
+                        } else {
+                            break
+                        }
+                    }
+                    out.push(move e)
+                    if token.kind is .EmptyTag { out.push(Ev { kind: CLOSE, name: move name, text: "", keys: [], vals: [] }) }
+                }
+                .EndTag => out.push(Ev { kind: CLOSE, name: utf8(token.qualified(buf))?, text: "", keys: [], vals: [] })
+                .Text => out.push(Ev { kind: TEXT, name: "", text: xml.decode(token.content(buf)), keys: [], vals: [] })
+                .Cdata => out.push(Ev { kind: TEXT, name: "", text: utf8(token.content(buf))?, keys: [], vals: [] })
+                .Comment | .Pi | .Declaration => {}
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+fn zip_entry(bytes: [u8], path: str) -> Vec<u8> fails { Oops } {
+    try {
+        let opts = zip.Options.default()
+        zip.Archive.from_bytes_with(bytes, opts)?.bytes(path, opts)?
+    } catch { _ => fail Oops { msg: "the file is damaged or not this format" } }
+}
+
+fn zip_of(names: Vec<str>, parts: Vec<str>, stored_first: bool) -> Vec<u8> fails { Oops } {
+    let archive = zip.Archive.new()
+    for i in 0..names.len() {
+        let name: str = names.get_cloned(i) ?? ""
+        let data: Vec<u8> = std.bytes.of_str(parts.get_cloned(i) ?? "")
+        try {
+            if i == 0 && stored_first {
+                archive.put(name, data.view_of(), .Stored)?
+            } else {
+                archive.put(name, data.view_of(), .Deflated)?
+            }
+        } catch { _ => fail Oops { msg: "cannot write the document" } }
+    }
+    zip.Archive.to_bytes(archive)
+}
+
+const XML_HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+
+// ---- word processing: readers give HTML ----
+
+pub fn docx_html(bytes: [u8]) -> str fails { Oops } {
+    let out: str = ""
+    let para: str = ""
+    let level: u64 = 0
+    let bullet: bool = false
+    let in_text: bool = false
+    let cells: u64 = 0
+    for e in events(zip_entry(bytes, "word/document.xml")?.view_of())? {
+        if e.kind == TEXT {
+            if in_text { para.push(esc(e.text)) }
+            continue
+        }
+        let open: bool = e.kind == OPEN
+        match e.name {
+            "w:t" => in_text = open
+            "w:tab" => if open { para.push("\t") }
+            "w:br" => if open { para.push("<br>") }
+            "w:pStyle" => if open {
+                let style: str = attr_of(e, "w:val")
+                if style.starts_with("Heading") { level = std.num.parse_u64(style[7..style.len()].clone()) ?? 1 }
+                if style == "Title" { level = 1 }
+            }
+            "w:numPr" => if open { bullet = true }
+            "w:tbl" => out.push(if open { "<table>" } else { "</table>\n" })
+            "w:tr" => out.push(if open { "<tr>" } else { "</tr>\n" })
+            "w:tc" => {
+                out.push(if open { "<td>" } else { "</td>" })
+                if open { cells += 1 } else if cells > 0 { cells -= 1 }
+            }
+            "w:p" => if !open {
+                if cells > 0 {
+                    out.push(para)
+                } else if !para.is_empty() {
+                    let tag: str = if level > 0 { "h${std.num.min(level, 6)}" } else if bullet { "li" } else { "p" }
+                    out.push("<$tag>$para</$tag>\n")
+                }
+                para = ""
+                level = 0
+                bullet = false
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn odt_html(bytes: [u8]) -> str fails { Oops } {
+    let out: str = ""
+    let para: str = ""
+    let depth: u64 = 0
+    let level: u64 = 0
+    let items: u64 = 0
+    for e in events(zip_entry(bytes, "content.xml")?.view_of())? {
+        if e.kind == TEXT {
+            if depth > 0 { para.push(esc(e.text)) }
+            continue
+        }
+        let open: bool = e.kind == OPEN
+        match e.name {
+            "text:h" | "text:p" => {
+                if open {
+                    depth += 1
+                    if e.name == "text:h" { level = std.num.parse_u64(attr_of(e, "text:outline-level")) ?? 1 }
+                } else {
+                    if depth > 0 { depth -= 1 }
+                    let tag: str = if level > 0 { "h${std.num.min(level, 6)}" } else if items > 0 { "li" } else { "p" }
+                    if !para.is_empty() { out.push("<$tag>$para</$tag>\n") }
+                    para = ""
+                    level = 0
+                }
+            }
+            "text:s" => if open { para.push(" ") }
+            "text:tab" => if open { para.push("\t") }
+            "text:line-break" => if open { para.push("<br>") }
+            "text:list-item" => if open { items += 1 } else if items > 0 { items -= 1 }
+            "table:table" => out.push(if open { "<table>" } else { "</table>\n" })
+            "table:table-row" => out.push(if open { "<tr>" } else { "</tr>\n" })
+            "table:table-cell" => out.push(if open { "<td>" } else { "</td>" })
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn pptx_html(bytes: [u8]) -> str fails { Oops } {
+    let opts = zip.Options.default()
+    let archive = try { zip.Archive.from_bytes_with(bytes, opts)? } catch { _ => fail Oops { msg: "not a readable PPTX" } }
+    let out: str = ""
+    loop (n: u64 = 1) {
+        let path: str = "ppt/slides/slide$n.xml"
+        if archive.find(path) is .None { break }
+        let slide: Vec<u8> = try { archive.bytes(path, opts)? } catch { _ => fail Oops { msg: "damaged slide" } }
+        out.push("<h2>Slide $n</h2>\n")
+        let para: str = ""
+        let in_text: bool = false
+        for e in events(slide.view_of())? {
+            if e.kind == TEXT {
+                if in_text { para.push(esc(e.text)) }
+            } else if e.name == "a:t" {
+                in_text = e.kind == OPEN
+            } else if e.name == "a:p" && e.kind == CLOSE {
+                if !para.is_empty() { out.push("<p>$para</p>\n") }
+                para = ""
+            }
+        }
+        continue(n + 1)
+    }
+    out
+}
+
+/// Windows-1252 bytes above 127 as text (the Latin-1 range is what RTF mostly uses).
+fn push_code(mut out: str, code: u64) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    if code < 128 {
+        b.push_byte(code.to_u8())
+    } else if code < 2048 {
+        b.push_byte((192 + code / 64).to_u8())
+        b.push_byte((128 + code % 64).to_u8())
+    } else {
+        b.push_byte((224 + (code / 4096) % 16).to_u8())
+        b.push_byte((128 + (code / 64) % 64).to_u8())
+        b.push_byte((128 + code % 64).to_u8())
+    }
+    out.push(b.to_str() ?? "?")
+}
+
+fn hex_digit(b: u8) -> u64 {
+    if b >= '0' && b <= '9' { (b - '0').to_u64() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else if b >= 'A' && b <= 'F' { (b - 'A').to_u64() + 10 } else { 0 }
+}
+
+fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// The plain text of an RTF file.
+pub fn rtf_text(src: [u8]) -> str fails { Oops } {
+    if src.len < 5 || src[0] != '{' || src[1] != '\\' { fail Oops { msg: "not an RTF file" } }
+    let out: str = ""
+    // Depth of the group being skipped (font tables, pictures and so on); 0 = none.
+    let depth: u64 = 0
+    let skip: u64 = 0
+    let fallback: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= src.len { break }
+        let c: u8 = src[i]
+        if c == '{' {
+            depth += 1
+            continue(i + 1)
+        }
+        if c == '}' {
+            if skip == depth { skip = 0 }
+            if depth > 0 { depth -= 1 }
+            continue(i + 1)
+        }
+        if c == '\r' || c == '\n' { continue(i + 1) }
+        if c != '\\' {
+            if fallback > 0 { fallback -= 1 } else if skip == 0 { push_code(mut out, c.to_u64()) }
+            continue(i + 1)
+        }
+        if i + 1 >= src.len { break }
+        let d: u8 = src[i + 1]
+        if d == '\'' && i + 3 < src.len {
+            if fallback > 0 { fallback -= 1 } else if skip == 0 { push_code(mut out, hex_digit(src[i + 2]) * 16 + hex_digit(src[i + 3])) }
+            continue(i + 4)
+        }
+        if !is_letter(d) {
+            if d == '*' && skip == 0 { skip = depth }
+            if (d == '\\' || d == '{' || d == '}') && skip == 0 { push_code(mut out, d.to_u64()) }
+            if d == '~' && skip == 0 { out.push(" ") }
+            continue(i + 2)
+        }
+        let end: u64 = i + 1
+        loop {
+            if end < src.len && is_letter(src[end]) { end += 1 } else { break }
+        }
+        let word: str = utf8(src[i + 1..end])?
+        let negative: bool = end < src.len && src[end] == '-'
+        if negative { end += 1 }
+        let number: u64 = 0
+        loop {
+            if end < src.len && src[end] >= '0' && src[end] <= '9' {
+                number = number * 10 + (src[end] - '0').to_u64()
+                end += 1
+            } else {
+                break
+            }
+        }
+        if end < src.len && src[end] == ' ' { end += 1 }
+        match word {
+            "fonttbl" | "colortbl" | "stylesheet" | "info" | "pict" | "header" | "footer" => if skip == 0 { skip = depth }
+            "par" | "line" | "row" => if skip == 0 { out.push("\n\n") }
+            "tab" | "cell" => if skip == 0 { out.push("\t") }
+            "u" => if skip == 0 {
+                // \uN is a signed 16-bit value, followed by one fallback character.
+                push_code(mut out, if negative && number <= 65536 { 65536 - number } else { number })
+                fallback = 1
+            }
+            _ => {}
+        }
+        continue(end)
+    }
+    out
+}
+
+// ---- word processing: writers take Markdown-like lines ----
+
+/// kind 0 paragraph, 1..3 heading level, 4 bullet, 5 table row (cells split by tabs).
+struct Block {
+    kind: u64
+    text: str
+}
+
+fn blocks(marked: str) -> Vec<Block> {
+    let out: Vec<Block> = []
+    for raw in marked.split("\n") {
+        let line: str = raw.replace("**", "").replace("`", "")
+        if line.trim().is_empty() { continue }
+        let kind: u64 = 0
+        let text: str = line.trim().clone()
+        if text.starts_with("### ") || text.starts_with("#### ") {
+            kind = 3
+            text = text.replace("#", "").trim().clone()
+        } else if text.starts_with("## ") {
+            kind = 2
+            text = text[3..text.len()].clone()
+        } else if text.starts_with("# ") {
+            kind = 1
+            text = text[2..text.len()].clone()
+        } else if text.starts_with("- ") {
+            kind = 4
+            text = text[2..text.len()].clone()
+        } else if text.starts_with("| ") {
+            kind = 5
+            let row: str = text[2..text.len()].clone()
+            if row.ends_with(" |") { row = row[0..row.len() - 2].clone() }
+            if row.replace("---", "").replace("|", "").trim().is_empty() { continue }
+            text = row.replace(" | ", "\t")
+        }
+        out.push(Block { kind, text: move text })
+    }
+    out
+}
+
+fn write_docx(marked: str) -> Vec<u8> fails { Oops } {
+    let body: str = ""
+    let in_table: bool = false
+    for b in blocks(marked) {
+        if b.kind == 5 && !in_table {
+            body.push("<w:tbl><w:tblPr><w:tblBorders><w:top w:val=\"single\" w:sz=\"4\"/><w:left w:val=\"single\" w:sz=\"4\"/><w:bottom w:val=\"single\" w:sz=\"4\"/><w:right w:val=\"single\" w:sz=\"4\"/><w:insideH w:val=\"single\" w:sz=\"4\"/><w:insideV w:val=\"single\" w:sz=\"4\"/></w:tblBorders></w:tblPr>")
+            in_table = true
+        }
+        if b.kind != 5 && in_table {
+            body.push("</w:tbl>")
+            in_table = false
+        }
+        if b.kind == 5 {
+            body.push("<w:tr>")
+            for cell in b.text.split("\t") { body.push("<w:tc><w:p><w:r><w:t xml:space=\"preserve\">${esc(cell)}</w:t></w:r></w:p></w:tc>") }
+            body.push("</w:tr>")
+        } else {
+            let style: str = if b.kind >= 1 && b.kind <= 3 { "<w:pPr><w:pStyle w:val=\"Heading${b.kind}\"/></w:pPr>" } else { "" }
+            let mark: str = if b.kind == 4 { "\u{2022} " } else { "" }
+            body.push("<w:p>$style<w:r><w:t xml:space=\"preserve\">$mark${esc(b.text)}</w:t></w:r></w:p>")
+        }
+    }
+    if in_table { body.push("</w:tbl><w:p/>") }
+    let ns: str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\""
+    let styles: str = ""
+    for level in 1..=3u64 {
+        styles.push("<w:style w:type=\"paragraph\" w:styleId=\"Heading$level\"><w:name w:val=\"heading $level\"/><w:pPr><w:spacing w:before=\"240\" w:after=\"120\"/><w:outlineLvl w:val=\"${level - 1}\"/></w:pPr><w:rPr><w:b/><w:sz w:val=\"${40 - level * 6}\"/></w:rPr></w:style>")
+    }
+    let rel: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    zip_of(["[Content_Types].xml", "_rels/.rels", "word/document.xml", "word/styles.xml", "word/_rels/document.xml.rels"], [
+        "$XML_HEAD<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/></Types>",
+        "$XML_HEAD<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"$rel/officeDocument\" Target=\"word/document.xml\"/></Relationships>",
+        "$XML_HEAD<w:document $ns><w:body>$body</w:body></w:document>",
+        "$XML_HEAD<w:styles $ns>$styles</w:styles>",
+        "$XML_HEAD<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"$rel/styles\" Target=\"styles.xml\"/></Relationships>",
+    ], false)?
+}
+
+const ODF_NS: str = "xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" office:version=\"1.2\""
+
+fn odf_package(mime: str, content: str) -> Vec<u8> fails { Oops } {
+    let manifest: str = "$XML_HEAD<manifest:manifest xmlns:manifest=\"urn:oasis:names:tc:opendocument:xmlns:manifest:1.0\" manifest:version=\"1.2\"><manifest:file-entry manifest:full-path=\"/\" manifest:media-type=\"$mime\"/><manifest:file-entry manifest:full-path=\"content.xml\" manifest:media-type=\"text/xml\"/></manifest:manifest>"
+    zip_of(["mimetype", "content.xml", "META-INF/manifest.xml"], [mime.clone(), content.clone(), move manifest], true)?
+}
+
+fn write_odt(marked: str) -> Vec<u8> fails { Oops } {
+    let body: str = ""
+    let in_table: bool = false
+    for b in blocks(marked) {
+        if b.kind == 5 && !in_table {
+            body.push("<table:table table:name=\"Table\">")
+            in_table = true
+        }
+        if b.kind != 5 && in_table {
+            body.push("</table:table>")
+            in_table = false
+        }
+        if b.kind == 5 {
+            body.push("<table:table-row>")
+            for cell in b.text.split("\t") { body.push("<table:table-cell office:value-type=\"string\"><text:p>${esc(cell)}</text:p></table:table-cell>") }
+            body.push("</table:table-row>")
+        } else if b.kind >= 1 && b.kind <= 3 {
+            body.push("<text:h text:outline-level=\"${b.kind}\">${esc(b.text)}</text:h>")
+        } else if b.kind == 4 {
+            body.push("<text:list><text:list-item><text:p>${esc(b.text)}</text:p></text:list-item></text:list>")
+        } else {
+            body.push("<text:p>${esc(b.text)}</text:p>")
+        }
+    }
+    if in_table { body.push("</table:table>") }
+    odf_package("application/vnd.oasis.opendocument.text", "$XML_HEAD<office:document-content $ODF_NS><office:body><office:text>$body</office:text></office:body></office:document-content>")?
+}
+
+/// RTF is ASCII: everything else goes in as \uN escapes.
+fn rtf_escape(s: str) -> str {
+    let out: str = ""
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c == 92 || c == 123 || c == 125 {
+            out.push("\\")
+            push_code(mut out, c.to_u64())
+        } else if c == 9 {
+            out.push("\\tab ")
+        } else if c < 128 {
+            push_code(mut out, c.to_u64())
+        } else if c < 65536 {
+            let signed: i64 = if c > 32767 { c.to_i64() - 65536 } else { c.to_i64() }
+            out.push("\\u$signed?")
+        } else {
+            out.push("?")
+        }
+    }
+    out
+}
+
+fn write_rtf(marked: str) -> Vec<u8> {
+    let out: str = "{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Calibri;}}\\f0\\fs22\n"
+    for b in blocks(marked) {
+        if b.kind >= 1 && b.kind <= 3 {
+            out.push("{\\b\\fs${44 - b.kind * 6} ${rtf_escape(b.text)}}\\par\n")
+        } else if b.kind == 4 {
+            out.push("\\bullet  ${rtf_escape(b.text)}\\par\n")
+        } else {
+            out.push("${rtf_escape(b.text)}\\par\n")
+        }
+    }
+    out.push("}")
+    std.bytes.of_str(out)
+}
+
+// ---- spreadsheets ----
+
+/// Rows of cells become objects keyed by the first row, like CSV.
+fn rows_value(rows: Vec<Vec<str>>, typed: bool) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    let header: Vec<str> = rows.get_cloned(0) ?? []
+    for r in 1..rows.len() {
+        let row: Vec<str> = rows.get_cloned(r) ?? []
+        let o: std.json.ObjectBuilder = std.json.object()
+        for i in 0..std.num.max(header.len(), row.len()) {
+            let key: str = header.get_cloned(i) ?? "column${i + 1}"
+            let val: str = row.get_cloned(i) ?? ""
+            o.push(key, if typed && !val.is_empty() { plain_value(val) } else { str_value(val) })
+        }
+        items.push(o.finish())
+    }
+    .List { items: move items }
+}
+
+/// "BC12" is column 54 (zero-based).
+fn column_of(cell: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..cell.len() {
+        let b: u8 = cell.byte(i)
+        if b >= 'A' && b <= 'Z' { n = n * 26 + (b - 'A').to_u64() + 1 } else { break }
+    }
+    if n == 0 { 0 } else { n - 1 }
+}
+
+fn column_name(i: u64) -> str {
+    let out: str = ""
+    loop (n: u64 = i + 1) {
+        if n == 0 { break }
+        let letter: str = ""
+        push_code(mut letter, 65 + (n - 1) % 26)
+        out = "$letter$out"
+        continue((n - 1) / 26)
+    }
+    out
+}
+
+pub fn read_xlsx(bytes: [u8]) -> std.json.Value fails { Oops } {
+    let opts = zip.Options.default()
+    let archive = try { zip.Archive.from_bytes_with(bytes, opts)? } catch { _ => fail Oops { msg: "not a readable XLSX" } }
+    let shared: Vec<str> = []
+    if archive.find("xl/sharedStrings.xml") is .Some(_) {
+        let data: Vec<u8> = try { archive.bytes("xl/sharedStrings.xml", opts)? } catch { _ => fail Oops { msg: "damaged XLSX" } }
+        let current: str = ""
+        let in_text: bool = false
+        for e in events(data.view_of())? {
+            if e.kind == TEXT {
+                if in_text { current.push(e.text) }
+            } else if e.name == "t" {
+                in_text = e.kind == OPEN
+            } else if e.name == "si" && e.kind == CLOSE {
+                shared.push(current.clone())
+                current = ""
+            }
+        }
+    }
+    let sheet: Vec<u8> = try { archive.bytes("xl/worksheets/sheet1.xml", opts)? } catch { _ => fail Oops { msg: "the workbook has no sheet1" } }
+    let rows: Vec<Vec<str>> = []
+    let row: Vec<str> = []
+    let kind: str = ""
+    let at: u64 = 0
+    let value: str = ""
+    let in_value: bool = false
+    for e in events(sheet.view_of())? {
+        if e.kind == TEXT {
+            if in_value { value.push(e.text) }
+            continue
+        }
+        let open: bool = e.kind == OPEN
+        match e.name {
+            "c" => if open {
+                kind = attr_of(e, "t")
+                let cell: str = attr_of(e, "r")
+                at = if cell.is_empty() { row.len() } else { column_of(cell) }
+                value = ""
+            } else {
+                loop {
+                    if row.len() < at { row.push("") } else { break }
+                }
+                if kind == "s" {
+                    let index: u64 = std.num.parse_u64(value) ?? 0
+                    row.push(shared.get_cloned(index) ?? "")
+                } else if kind == "b" {
+                    row.push(if value == "1" { "true" } else { "false" })
+                } else {
+                    row.push(value.clone())
+                }
+            }
+            "v" | "t" => in_value = open
+            "row" => if !open {
+                rows.push(row.clone())
+                row = []
+            }
+            _ => {}
+        }
+    }
+    rows_value(rows, true)
+}
+
+pub fn read_ods(bytes: [u8]) -> std.json.Value fails { Oops } {
+    let rows: Vec<Vec<str>> = []
+    let row: Vec<str> = []
+    let cell: str = ""
+    let repeat: u64 = 1
+    let pending_empty: u64 = 0
+    let in_p: bool = false
+    for e in events(zip_entry(bytes, "content.xml")?.view_of())? {
+        if e.kind == TEXT {
+            if in_p { cell.push(e.text) }
+            continue
+        }
+        let open: bool = e.kind == OPEN
+        match e.name {
+            "table:table-cell" => if open {
+                cell = ""
+                repeat = std.num.parse_u64(attr_of(e, "table:number-columns-repeated")) ?? 1
+            } else if cell.is_empty() {
+                // Trailing runs of empty cells can be thousands wide; keep them only if text follows.
+                pending_empty += repeat
+            } else {
+                for _i in 0..std.num.min(pending_empty, 1000) { row.push("") }
+                pending_empty = 0
+                for _i in 0..std.num.min(repeat, 1000) { row.push(cell.clone()) }
+            }
+            "text:p" => in_p = open
+            "table:table-row" => if !open {
+                if !row.is_empty() { rows.push(row.clone()) }
+                row = []
+                pending_empty = 0
+            }
+            "table:table" => if !open { break }
+            _ => {}
+        }
+    }
+    rows_value(rows, true)
+}
+
+fn is_number(s: str) -> bool {
+    if plain_value(s) is .Number { .. } { true } else { false }
+}
+
+pub fn write_xlsx(v: std.json.Value) -> Vec<u8> fails { Oops } {
+    let data: str = ""
+    let rows: Vec<Vec<str>> = table(v)
+    for r in 0..rows.len() {
+        data.push("<row r=\"${r + 1}\">")
+        let row: Vec<str> = rows.get_cloned(r) ?? []
+        for i in 0..row.len() {
+            let c: str = row.get_cloned(i) ?? ""
+            let at: str = "${column_name(i)}${r + 1}"
+            if r > 0 && is_number(c) {
+                data.push("<c r=\"$at\"><v>$c</v></c>")
+            } else {
+                data.push("<c r=\"$at\" t=\"inlineStr\"><is><t xml:space=\"preserve\">${esc(c)}</t></is></c>")
+            }
+        }
+        data.push("</row>")
+    }
+    let main: str = "xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\""
+    let rel: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    let pkg: str = "http://schemas.openxmlformats.org/package/2006/relationships"
+    let kind: str = "application/vnd.openxmlformats-officedocument.spreadsheetml"
+    zip_of(["[Content_Types].xml", "_rels/.rels", "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/worksheets/sheet1.xml"], [
+        "$XML_HEAD<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"$kind.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"$kind.worksheet+xml\"/></Types>",
+        "$XML_HEAD<Relationships xmlns=\"$pkg\"><Relationship Id=\"rId1\" Type=\"$rel/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>",
+        "$XML_HEAD<workbook $main xmlns:r=\"$rel\"><sheets><sheet name=\"Sheet1\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>",
+        "$XML_HEAD<Relationships xmlns=\"$pkg\"><Relationship Id=\"rId1\" Type=\"$rel/worksheet\" Target=\"worksheets/sheet1.xml\"/></Relationships>",
+        "$XML_HEAD<worksheet $main><sheetData>$data</sheetData></worksheet>",
+    ], false)?
+}
+
+pub fn write_ods(v: std.json.Value) -> Vec<u8> fails { Oops } {
+    let data: str = ""
+    let rows: Vec<Vec<str>> = table(v)
+    for r in 0..rows.len() {
+        data.push("<table:table-row>")
+        for c in rows.get_cloned(r) ?? [] {
+            if r > 0 && is_number(c) {
+                data.push("<table:table-cell office:value-type=\"float\" office:value=\"$c\"><text:p>$c</text:p></table:table-cell>")
+            } else {
+                data.push("<table:table-cell office:value-type=\"string\"><text:p>${esc(c)}</text:p></table:table-cell>")
+            }
+        }
+        data.push("</table:table-row>")
+    }
+    odf_package("application/vnd.oasis.opendocument.spreadsheet", "$XML_HEAD<office:document-content $ODF_NS><office:body><office:spreadsheet><table:table table:name=\"Sheet1\">$data</table:table></office:spreadsheet></office:body></office:document-content>")?
+}
+
+test "office documents keep headings and tables" {
+    let src: Vec<u8> = std.bytes.of_str("# Title\n\nHello caf\u{e9}\n\n- item\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n")
+    for f in ["docx", "odt", "rtf"] {
+        let made: Vec<u8> = write_doc("md", f, src.view_of(), "t") ?? []
+        let back: Vec<u8> = write_doc(f, "txt", made.view_of(), "t") ?? []
+        let text: str = std.text.from_utf8_lossy(back.view_of())
+        assert text.contains("Title") && text.contains("caf\u{e9}") && text.contains("item")
+    }
+}

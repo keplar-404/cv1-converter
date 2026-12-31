@@ -1,0 +1,88 @@
+namespace conv
+
+// Which formats exist, and which targets each source can be turned into.
+
+pub fn data_in() -> Vec<str> { ["json", "jsonl", "yaml", "toml", "csv", "tsv", "xml", "msgpack", "cbor", "xlsx", "ods"] }
+pub fn doc_in() -> Vec<str> { ["md", "html", "txt", "pdf", "epub", "docx", "odt", "rtf", "pptx"] }
+pub fn doc_out() -> Vec<str> { ["md", "html", "txt", "pdf", "epub", "docx", "odt", "rtf"] }
+pub fn image_out() -> Vec<str> { ["png", "jpg", "webp", "gif", "bmp", "tga", "tiff", "qoi", "ppm", "ico", "avif"] }
+pub fn subtitles() -> Vec<str> { ["srt", "vtt", "ass"] }
+pub fn archive_out() -> Vec<str> { ["zip", "tar", "tar.gz", "tar.zst", "tar.br", "tar.lz4"] }
+pub fn archive_in() -> Vec<str> { ["zip", "tar", "tar.gz", "tar.zst", "tar.br", "tar.lz4", "tar.xz", "7z", "rar"] }
+pub fn single_in() -> Vec<str> { ["gz", "zst", "br", "lz4", "xz"] }
+pub fn single_out() -> Vec<str> { ["gz", "zst", "br", "lz4"] }
+pub fn audio() -> Vec<str> { ["mp3", "wav", "flac", "ogg", "opus", "m4a", "aac"] }
+pub fn video() -> Vec<str> { ["mp4", "mkv", "webm", "mov", "avi"] }
+
+/// The format name of a path: "photo.JPEG" is "jpg", "a.tar.gz" is "tar.gz", no extension is "".
+pub fn ext_of(path: str) -> str {
+    let low: str = std.text.ascii_lower_str(path)
+    for t in ["tar.gz", "tar.zst", "tar.br", "tar.lz4", "tar.xz"] {
+        if low.ends_with(".$t") { return t.clone() }
+    }
+    let parts: Vec<str> = low.replace("\\", "/").split("/")
+    let name: str = parts.get(parts.len() - 1) ?? ""
+    let dots: Vec<str> = name.split(".")
+    if dots.len() < 2 { return "" }
+    let e: str = dots.get(dots.len() - 1) ?? ""
+    match e {
+        "jpeg" => "jpg"
+        "yml" => "yaml"
+        "htm" => "html"
+        "markdown" => "md"
+        "tif" => "tiff"
+        "ndjson" => "jsonl"
+        "tgz" => "tar.gz"
+        _ => e
+    }
+}
+
+fn add_all(mut out: Vec<str>, more: Vec<str>, source: str) {
+    for t in more {
+        if t != source && !out.contains(t) { out.push(t.clone()) }
+    }
+}
+
+/// Every format a file of type `source` can become.
+pub fn targets(source: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if data_in().contains(source) {
+        add_all(mut out, data_in(), source)
+        add_all(mut out, doc_out(), source)
+    } else if doc_in().contains(source) {
+        add_all(mut out, doc_out(), source)
+    } else if image_out().contains(source) || source == "svg" {
+        add_all(mut out, image_out(), source)
+        add_all(mut out, ["pdf"], source)
+        if source == "gif" { add_all(mut out, ["mp4", "webm"], source) }
+    } else if audio().contains(source) {
+        add_all(mut out, audio(), source)
+    } else if video().contains(source) {
+        add_all(mut out, video(), source)
+        add_all(mut out, audio(), source)
+        add_all(mut out, ["gif", "png", "jpg"], source)
+    } else if subtitles().contains(source) {
+        add_all(mut out, subtitles(), source)
+    }
+    if archive_in().contains(source) { add_all(mut out, archive_out(), source) }
+    if single_in().contains(source) { add_all(mut out, ["unpacked"], source) }
+    // Any file at all can be wrapped in an archive or compressed.
+    if !archive_in().contains(source) && !single_in().contains(source) {
+        add_all(mut out, ["zip", "tar.gz"], source)
+        add_all(mut out, single_out(), source)
+    }
+    out
+}
+
+test "extensions are normalised" {
+    assert ext_of("C:\\a.b\\Photo.JPEG") == "jpg"
+    assert ext_of("x/y.tar.gz") == "tar.gz"
+    assert ext_of("x.d/noext") == ""
+}
+
+test "targets never include the source" {
+    for s in data_in() { assert !targets(s).contains(s) }
+    assert targets("png").contains("jpg")
+    assert targets("mp4").contains("mp3")
+    assert !targets("mp3").contains("png")
+}

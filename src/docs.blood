@@ -1,0 +1,275 @@
+namespace conv
+
+// Documents. Every source becomes HTML body markup, and every target is written from that.
+
+fn paragraphs(text: str) -> str {
+    let out: str = ""
+    for block in text.replace("\r", "").split("\n\n") {
+        if !block.trim().is_empty() { out.push("<p>${esc(block.trim()).replace("\n", "<br>\n")}</p>\n") }
+    }
+    out
+}
+
+/// What sits between <body> and </body>, or the whole text when there is no body tag.
+fn body_of(html: str) -> str {
+    let low: str = std.text.ascii_lower_str(html)
+    let open: u64 = try { low.find("<body")? } catch { _ => return html.clone() }
+    let start: u64 = try { low.find_from(">", open)? } catch { _ => return html.clone() }
+    let end: u64 = try { low.find_from("</body>", start)? } catch { _ => html.len() }
+    html[start + 1..end].clone()
+}
+
+fn table_html(v: std.json.Value) -> str {
+    let out: str = "<table border=\"1\">\n"
+    let rows: Vec<Vec<str>> = table(v)
+    for i in 0..rows.len() {
+        let cell: str = if i == 0 { "th" } else { "td" }
+        out.push("<tr>")
+        for c in rows.get_cloned(i) ?? [] { out.push("<$cell>${esc(c)}</$cell>") }
+        out.push("</tr>\n")
+    }
+    out.push("</table>\n")
+    out
+}
+
+fn table_md(v: std.json.Value) -> str {
+    let out: str = ""
+    let rows: Vec<Vec<str>> = table(v)
+    for i in 0..rows.len() {
+        let cells: Vec<str> = []
+        for c in rows.get_cloned(i) ?? [] { cells.push(c.replace("|", "\\|").replace("\n", " ")) }
+        out.push("| ${std.text.join(cells, " | ")} |\n")
+        if i == 0 {
+            let rule: Vec<str> = []
+            for _c in cells { rule.push("---") }
+            out.push("| ${std.text.join(rule, " | ")} |\n")
+        }
+    }
+    out
+}
+
+fn pdf_text(bytes: [u8]) -> str fails { Oops } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    try {
+        let doc = pdf.parse_doc(bytes)?
+        let pages = pdf.collect_pages(bytes, mut doc)?
+        pdf.extract_all_text(bytes, mut doc, pages.view_of(), mut out)?
+    } catch { _ => fail Oops { msg: "cannot read this PDF (encrypted or damaged?)" } }
+    out.to_str() ?? std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Block tags become line breaks and Markdown markers; other tags are dropped.
+fn strip_html(src: str, markdown: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let skip: bool = false
+    let at: u64 = 0
+    let parts: Vec<str> = src.split("<")
+    for part in parts {
+        let tag: str = ""
+        let text: str = ""
+        if at == 0 {
+            text.push(part)
+        } else {
+            let end: u64 = try { part.find(">")? } catch { _ => part.len() }
+            tag = std.text.ascii_lower_str(part[0..end].clone())
+            text = if end < part.len() { part[end + 1..part.len()].clone() } else { "" }
+        }
+        at += 1
+        let pieces: Vec<str> = tag.replace("\n", " ").split(" ")
+        let name: str = (pieces.get(0) ?? "").replace("/", "")
+        let closing: bool = tag.starts_with("/")
+        if name == "script" || name == "style" { skip = !closing }
+        match name {
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                out.push_str("\n\n")
+                if markdown && !closing {
+                    let level: u64 = (name.byte(1) - '0').to_u64()
+                    for _i in 0..level { out.push_str("#") }
+                    out.push_str(" ")
+                }
+            }
+            "p" | "div" | "ul" | "ol" | "table" | "blockquote" | "pre" => out.push_str("\n\n")
+            "br" | "tr" => out.push_str("\n")
+            "li" => if !closing { out.push_str(if markdown { "\n- " } else { "\n* " }) }
+            "td" | "th" => if !closing { out.push_str(if markdown { " | " } else { "\t" }) }
+            "strong" | "b" => if markdown { out.push_str("**") }
+            "em" | "i" => if markdown { out.push_str("*") }
+            "code" => if markdown { out.push_str("`") }
+            _ => {}
+        }
+        if !skip { out.push_str(text.replace("\n", " ")) }
+    }
+    let decoded: str = html.decode_entities(out.to_str() ?? "")
+    let lines: Vec<str> = []
+    let blank: bool = true
+    for line in decoded.split("\n") {
+        let t: str = line.trim()
+        if t.is_empty() {
+            if !blank { lines.push("") }
+            blank = true
+        } else {
+            lines.push(t.clone())
+            blank = false
+        }
+    }
+    let joined: str = std.text.join(lines, "\n").trim()
+    "$joined\n"
+}
+
+fn full_page(title: str, body: str) -> str {
+    "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>${esc(title)}</title>\n</head>\n<body>\n$body\n</body>\n</html>\n"
+}
+
+/// Text made safe for a PDF string in Latin-1; characters outside it become "?".
+fn pdf_string(line: str, mut out: std.bytes.Bytes) {
+    out.push_byte('(')
+    for ch in line.chars() {
+        let c: u32 = ch
+        if c == 40 || c == 41 || c == 92 {
+            out.push_byte('\\')
+            out.push_byte(c.to_u8())
+        } else if c >= 32 && c < 256 {
+            out.push_byte(c.to_u8())
+        } else {
+            out.push_byte('?')
+        }
+    }
+    out.push_byte(')')
+}
+
+fn wrap(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in text.replace("\r", "").replace("\t", "    ").split("\n") {
+        let line: str = ""
+        for word in raw.split(" ") {
+            if !line.is_empty() && line.len() + word.len() + 1 > width {
+                out.push(line.clone())
+                line = ""
+            }
+            if !line.is_empty() { line.push(" ") }
+            line.push(word)
+            loop {
+                if line.len() <= width { break }
+                let cut: u64 = line.floor_char_boundary(width)
+                out.push(line[0..cut].clone())
+                line = line[cut..line.len()].clone()
+            }
+        }
+        out.push(move line)
+    }
+    out
+}
+
+/// Assembles numbered objects into a PDF file. Object 1 must be the catalog.
+fn pdf_file(objects: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n")
+    let offsets: Vec<u64> = []
+    for i in 0..objects.len() {
+        offsets.push(out.len())
+        out.push_str("${i + 1} 0 obj\n")
+        out.push_bytes((objects.get_cloned(i) ?? []).view_of())
+        out.push_str("\nendobj\n")
+    }
+    let xref: u64 = out.len()
+    out.push_str("xref\n0 ${objects.len() + 1}\n0000000000 65535 f \n")
+    for off in offsets {
+        let digits: str = "$off"
+        for _i in digits.len()..10 { out.push_str("0") }
+        out.push_str("$digits 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ${objects.len() + 1} /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn pdf_stream(dict: str, data: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("<< $dict /Length ${data.len} >>\nstream\n")
+    out.push_bytes(data)
+    out.push_str("\nendstream")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A plain-text PDF: A4 pages of 10 pt Courier.
+fn text_pdf(text: str) -> Vec<u8> {
+    let lines: Vec<str> = wrap(text, 82)
+    let per_page: u64 = 62
+    let pages: u64 = std.num.max((lines.len() + per_page - 1) / per_page, 1)
+    let kids: str = ""
+    for p in 0..pages { kids.push("${4 + p * 2} 0 R ") }
+    let objects: Vec<Vec<u8>> = []
+    objects.push(std.bytes.of_str("<< /Type /Catalog /Pages 2 0 R >>"))
+    objects.push(std.bytes.of_str("<< /Type /Pages /Kids [$kids] /Count $pages >>"))
+    objects.push(std.bytes.of_str("<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>"))
+    for p in 0..pages {
+        objects.push(std.bytes.of_str("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents ${5 + p * 2} 0 R >>"))
+        let body: std.bytes.Bytes = std.bytes.Bytes.new()
+        body.push_str("BT /F1 10 Tf 12 TL 50 792 Td\n")
+        for i in p * per_page..std.num.min((p + 1) * per_page, lines.len()) {
+            pdf_string(lines.get_cloned(i) ?? "", mut body)
+            body.push_str(" Tj T*\n")
+        }
+        body.push_str("ET")
+        objects.push(pdf_stream("", body.view_of()))
+    }
+    pdf_file(objects)
+}
+
+fn source_html(format: str, bytes: [u8]) -> str fails { Oops } {
+    if data_in().contains(format) { return table_html(read_data(format, bytes)?) }
+    let body: str = match format {
+        "md" => md.to_html(utf8(bytes)?).clone()
+        "html" => body_of(utf8(bytes)?)
+        "txt" => paragraphs(utf8(bytes)?)
+        "pdf" => paragraphs(pdf_text(bytes)?)
+        "epub" => epub_html(bytes)?
+        "docx" => docx_html(bytes)?
+        "odt" => odt_html(bytes)?
+        "pptx" => pptx_html(bytes)?
+        "rtf" => paragraphs(rtf_text(bytes)?)
+        _ => fail Oops { msg: "cannot read $format as a document" }
+    }
+    body
+}
+
+pub fn write_doc(source: str, target: str, bytes: [u8], title: str) -> Vec<u8> fails { Oops } {
+    // Shortcuts that keep more of the original than a pass through HTML would.
+    if target == "md" && data_in().contains(source) { return std.bytes.of_str(table_md(read_data(source, bytes)?)) }
+    if source == "txt" && (target == "md" || target == "pdf") {
+        let text: str = utf8(bytes)?
+        return if target == "md" { std.bytes.of_str(text) } else { text_pdf(text) }
+    }
+    if source == "pdf" && target == "txt" { return std.bytes.of_str(pdf_text(bytes)?) }
+    let body: str = source_html(source, bytes)?
+    match target {
+        "html" => std.bytes.of_str(full_page(title, body))
+        "md" => std.bytes.of_str(strip_html(body, true))
+        "txt" => std.bytes.of_str(strip_html(body, false))
+        "docx" => write_docx(strip_html(body, true))?
+        "odt" => write_odt(strip_html(body, true))?
+        "rtf" => write_rtf(strip_html(body, true))
+        "pdf" => text_pdf(strip_html(body, false))
+        // EPUB needs well-formed XHTML, so rebuild it from the text.
+        "epub" => write_epub(title, paragraphs(strip_html(body, false)).replace("<br>", "<br/>"))?
+        _ => fail Oops { msg: "cannot write $target" }
+    }
+}
+
+test "documents convert through HTML" {
+    let md_in: str = "# Title\n\nHello **world**\n\n- one\n- two\n"
+    let text: Vec<u8> = write_doc("md", "md", std.bytes.of_str(md_in).view_of(), "t") ?? []
+    let back: str = std.text.from_utf8_lossy(text.view_of())
+    assert back.contains("# Title") && back.contains("**world**") && back.contains("- two")
+}
+
+test "a written PDF can be read again" {
+    let made: Vec<u8> = write_doc("txt", "pdf", std.bytes.of_str("alpha (beta) gamma").view_of(), "t") ?? []
+    let read: Vec<u8> = write_doc("pdf", "txt", made.view_of(), "t") ?? []
+    assert std.text.from_utf8_lossy(read.view_of()).contains("alpha (beta) gamma")
+}
+
+test "a written EPUB can be read again" {
+    let made: Vec<u8> = write_doc("txt", "epub", std.bytes.of_str("some words").view_of(), "t") ?? []
+    let read: Vec<u8> = write_doc("epub", "txt", made.view_of(), "t") ?? []
+    assert std.text.from_utf8_lossy(read.view_of()).contains("some words")
+}
