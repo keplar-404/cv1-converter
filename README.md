@@ -26,7 +26,7 @@ it: go to **System Settings, Privacy & Security** and choose **Open Anyway**.
 ### What your system needs
 
 Every system needs `ffmpeg` on the PATH for audio, video and AVIF. Everything else
-works without it.
+works without it. Writing AVIF needs ffmpeg 5 or newer.
 
 **Linux.** The AppImage is for desktop distributions built on glibc 2.35 or newer
 (Ubuntu 22.04, Debian 12, Fedora 36, Arch, openSUSE Tumbleweed and later). It does

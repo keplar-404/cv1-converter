@@ -59,6 +59,16 @@ fn run_ffmpeg(input: str, output: str, extra: Vec<str>) needs { std.sys.Process 
     run_tool(argv, "ffmpeg failed (is it installed and on PATH?)")?
 }
 
+/// Not every ffmpeg is built with the same encoders: if `extra` does not work,
+/// tries `other`.
+fn run_ffmpeg_either(input: str, output: str, extra: Vec<str>, other: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { Oops } {
+    let done: Result<(), Oops> = try run_ffmpeg(input, output, extra)
+    if done is .Err(_) {
+        std.sys.Fs.remove(output) catch { _ => {} }
+        run_ffmpeg(input, output, other)?
+    }
+}
+
 /// A file name in the temporary folder that nothing else is using.
 fn temp_file(ext: str) -> str needs { std.sys.Env, std.sys.Clock } {
     let folder: str = std.sys.Env.var("TEMP") ?? std.sys.Env.var("TMPDIR") ?? "/tmp"
@@ -125,7 +135,15 @@ pub fn convert_tuned(path: str, target: str, tune: Tune) -> str needs { std.sys.
         if target != "png" && target != "jpg" && target != "gif" {
             for a in media_quality(target, tune) { extra.push(a.clone()) }
         }
-        run_ffmpeg(path, out, extra)?
+        if target == "ogg" {
+            // Without libvorbis, Opus inside an Ogg file is the next best.
+            let other: Vec<str> = extra.clone()
+            other.push("-c:a")
+            other.push("libopus")
+            run_ffmpeg_either(path, out, extra, other)?
+        } else {
+            run_ffmpeg(path, out, extra)?
+        }
         return out
     }
     let picture: bool = image_out().contains(source) || source == "svg"
@@ -140,7 +158,8 @@ pub fn convert_tuned(path: str, target: str, tune: Tune) -> str needs { std.sys.
             try { std.sys.Fs.write(png, converted)? } catch { _ => fail Oops { msg: "cannot write a temporary file" } }
         }
         if target == "avif" {
-            run_ffmpeg(png, out, ["-frames:v", "1", "-c:v", "libaom-av1", "-still-picture", "1", "-pix_fmt", "yuv420p", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"])?
+            let even: str = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+            run_ffmpeg_either(png, out, ["-frames:v", "1", "-c:v", "libaom-av1", "-still-picture", "1", "-pix_fmt", "yuv420p", "-vf", even.clone()], ["-frames:v", "1", "-c:v", "libsvtav1", "-pix_fmt", "yuv420p", "-vf", even.clone()])?
         } else {
             let decoded: Vec<u8> = try { std.sys.Fs.read(png)? } catch { _ => fail Oops { msg: "cannot read this AVIF" } }
             let made: Vec<u8> = if target == "png" { decoded.clone() } else { write_image("png", target, decoded.view_of(), tune)? }

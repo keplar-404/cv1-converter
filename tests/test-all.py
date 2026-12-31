@@ -20,6 +20,11 @@ VIDEO = ["mp4", "mkv", "webm", "mov", "avi"]
 
 passed, failed = 0, []
 
+# ffmpeg older than 5 cannot write AVIF at all (Ubuntu 22.04 ships 4.4).
+if " avif " not in subprocess.run(["ffmpeg", "-hide_banner", "-muxers"], capture_output=True, text=True).stdout:
+    print("skipping AVIF: this ffmpeg cannot write it")
+    IMAGES.remove("avif")
+
 
 def targets(src):
     """Mirror of formats.blood `targets`."""
